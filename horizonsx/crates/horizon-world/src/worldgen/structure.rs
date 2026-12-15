@@ -298,6 +298,11 @@ impl std::fmt::Debug for StructureResources {
     }
 }
 impl StructureResources {
+    /// Let go of the loaded templates: read again from their files when next asked for. Pieces already built
+    /// keep the templates they hold.
+    pub fn forget_templates(&self) {
+        *self.templates.write().unwrap() = HashMap::new();
+    }
     pub fn new(
         registry: &'static BlockRegistry,
         transforms: StateTransforms,

@@ -3,7 +3,11 @@
 //! chunkgen_bench <client resource dir> [--seed S] [--size N] [--threads T]
 //!     [--center CX CZ] [--verify <material-stage parity dir>] [--no-decorate]
 //!     [--dimension overworld|the_nether|the_end]
-//!     [--warmup] [--json] [--no-map] [--snapshot PATH]
+//!     [--warmup] [--warmup-size N] [--json] [--no-map] [--snapshot PATH]
+//!
+//! `--warmup-size N` first generates (and drops) N x N chunks about chunk 0, 0, as Calcite's
+//! benchmark warms up over a 512-block radius: templates, pools and features load once per
+//! process, and a short warm-up leaves their loading in the measured time.
 use horizon_core::position::ChunkPos;
 use horizon_world::{
     DATA_VERSION,
@@ -26,6 +30,10 @@ use std::{
     },
     time::Instant,
 };
+
+/// The game's allocator (`horizon-client`'s `main.rs`), so allocation costs what it does there.
+#[global_allocator]
+static ALLOCATOR: horizon_threads::Allocator = horizon_threads::Allocator;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -278,6 +286,7 @@ fn main() -> Result<(), Error> {
     let mut snapshot_path = None;
     let mut decorate = true;
     let (mut warmup, mut json, mut map) = (false, false, true);
+    let mut warmup_size = 0i32;
     let mut dimension = String::from("minecraft:overworld");
     let mut starts: Option<(i32, i32, i32, i32, PathBuf)> = None;
     while let Some(arg) = args.next() {
@@ -291,6 +300,7 @@ fn main() -> Result<(), Error> {
             "--snapshot" => snapshot_path = Some(PathBuf::from(next())),
             "--no-decorate" => decorate = false,
             "--warmup" => warmup = true,
+            "--warmup-size" => warmup_size = next().parse()?,
             "--json" => json = true,
             "--no-map" => map = false,
             "--dimension" => {
@@ -332,6 +342,15 @@ fn main() -> Result<(), Error> {
     if let Some((x0, z0, x1, z1, out)) = starts {
         dump_starts(&generator, seed, [x0, z0, x1, z1], &out)?;
         return Ok(());
+    }
+    if warmup_size > 0 {
+        let mut worker = generator.worker();
+        let half = warmup_size / 2;
+        for z in -half..warmup_size - half {
+            for x in -half..warmup_size - half {
+                std::hint::black_box(worker.generate_proto(ChunkPos::new(x, z))?);
+            }
+        }
     }
     if warmup {
         let mut worker = generator.worker();
@@ -411,6 +430,10 @@ fn main() -> Result<(), Error> {
         .into_iter()
         .map(|slot| slot.into_inner().unwrap())
         .collect();
+    if std::env::var_os("HORIZON_BENCH_HEAP").is_some() {
+        let bytes: usize = chunks.iter().flatten().map(|c| c.terrain.heap_bytes()).sum();
+        println!("  terrain heap {:.1} KB/chunk", bytes as f64 / 1024.0 / count as f64);
+    }
     if let Some(path) = &snapshot_path {
         snapshot(&chunks, path, "terrain")?;
     }
@@ -597,7 +620,8 @@ fn snapshot(chunks: &[Option<ProtoChunk>], path: &Path, phase: &str) -> Result<(
         )?;
         for section in 0..terrain.height() as usize / 16 {
             let data = terrain.section(section).unwrap();
-            writeln!(out, "section {section} {:?}", data.to_nbt()?)?;
+            // The states alone: a palette's order is how it was written, not what it holds.
+            writeln!(out, "section {section}")?;
             for index in 0..4096 {
                 out.write_all(&data.get(index)?.0.to_le_bytes())?;
             }

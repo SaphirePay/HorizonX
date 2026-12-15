@@ -4,7 +4,7 @@ use super::aquifer::{
     AquiferBlockStates, AquiferError, DisabledAquifer, FluidPicker, NoiseBasedAquifer,
 };
 use crate::{
-    chunk::BlockSection,
+    worldgen::gen_section::GenSection,
     heightmap::{Heightmap, HeightmapChunk, HeightmapError, HeightmapState, HeightmapType},
     registry::{BlockRegistry, BlockStateId},
 };
@@ -44,6 +44,11 @@ pub trait TerrainAquifer {
     /// The fill decided this block without the aquifer (positive density or air
     /// above its skip height). Both old paths cleared the pending fluid update.
     fn note_skipped(&mut self) {}
+    /// The surface levels it found, for the next chunk's aquifer; `None` for one
+    /// that keeps none.
+    fn take_surface_levels(&mut self) -> Option<std::collections::HashMap<i64, i32>> {
+        None
+    }
 }
 impl<P: FluidPicker> TerrainAquifer for DisabledAquifer<P> {
     fn compute_substance(
@@ -77,6 +82,9 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> TerrainAquifer
     }
     fn note_skipped(&mut self) {
         NoiseBasedAquifer::note_skipped(self);
+    }
+    fn take_surface_levels(&mut self) -> Option<std::collections::HashMap<i64, i32>> {
+        Some(self.take_surfaces())
     }
 }
 
@@ -165,7 +173,7 @@ impl PreLightChunkStage {
 struct TerrainBlocks<'r, B: TerrainBlockStates> {
     min_y: i32,
     height: i32,
-    sections: Vec<BlockSection<'r>>,
+    sections: Vec<GenSection<'r>>,
     non_air: Vec<u16>,
     registry: &'r BlockRegistry,
     properties: B,
@@ -225,8 +233,8 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
     /// The heap bytes its sections, heightmaps and postprocessing marks hold (memory reports;
     /// the scheduled ticks are left out).
     pub fn heap_bytes(&self) -> usize {
-        self.blocks.sections.iter().map(BlockSection::heap_bytes).sum::<usize>()
-            + self.blocks.sections.capacity() * std::mem::size_of::<BlockSection>()
+        self.blocks.sections.iter().map(GenSection::heap_bytes).sum::<usize>()
+            + self.blocks.sections.capacity() * std::mem::size_of::<GenSection>()
             + self.blocks.non_air.capacity() * 2
             + self
                 .heightmaps
@@ -253,7 +261,7 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
             .ok_or(TerrainError::MissingAir)?;
         let section_count = (height / 16) as usize;
         let sections = (0..section_count)
-            .map(|_| BlockSection::uniform(air, registry))
+            .map(|_| GenSection::uniform(air, registry))
             .collect::<io::Result<Vec<_>>>()?;
         Ok(Self {
             stage: PreLightChunkStage::Empty,
@@ -439,7 +447,7 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
         }
         y
     }
-    pub fn section(&self, index: usize) -> Option<&BlockSection<'r>> {
+    pub fn section(&self, index: usize) -> Option<&GenSection<'r>> {
         self.blocks.sections.get(index)
     }
     pub fn heightmap(&self, kind: HeightmapType) -> Option<&Heightmap> {
@@ -527,6 +535,51 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
         }
         Ok(added)
     }
+    /// `set_block_worldgen` of one state at each block of the column at `x`, `z` from `y_top`
+    /// down to `y_low`, in that order, over blocks that are none of them air. Where the stage's
+    /// heightmaps are primed and a block lies at least 2 below each one's first available
+    /// height, its update changes nothing (`Heightmap::update`), so from the first such block
+    /// down the run is written in one pass; the blocks above it, if any, one at a time. The
+    /// state must not be air (a run of air would change the section's counts).
+    pub fn replace_solid_run_worldgen(
+        &mut self,
+        x: i32,
+        y_low: i32,
+        y_top: i32,
+        z: i32,
+        state: BlockStateId,
+    ) -> Result<(), TerrainError> {
+        if self.blocks.registry.state(state).is_none() {
+            return Err(TerrainError::InvalidState);
+        }
+        let bulk = !self.blocks.properties.heightmap_state(state).is_air();
+        let mut top = y_top;
+        while top >= y_low {
+            if !bulk {
+                self.set_block_worldgen(x, top, z, state)?;
+                top -= 1;
+                continue;
+            }
+            // The highest y every stage heightmap's update leaves alone.
+            let mut floor = Some(i32::MAX);
+            for &kind in self.stage.heightmaps() {
+                floor = match (floor, self.heightmap(kind)) {
+                    (Some(floor), Some(map)) => map
+                        .first_available(x & 15, z & 15)
+                        .ok()
+                        .map(|first| floor.min(first.wrapping_sub(2))),
+                    _ => None,
+                };
+            }
+            if floor.is_some_and(|floor| top <= floor) {
+                self.fill_solid_run(x, top, z, top - y_low + 1, state)?;
+                return Ok(());
+            }
+            self.set_block_worldgen(x, top, z, state)?;
+            top -= 1;
+        }
+        Ok(())
+    }
     pub fn update_heightmap(
         &mut self,
         kind: HeightmapType,
@@ -597,6 +650,143 @@ pub fn fill_noise<B: TerrainBlockStates>(
     aquifer: &mut (impl TerrainAquifer + ?Sized),
     default_block: BlockStateId,
 ) -> Result<(), TerrainError> {
+    fill_noise_proven(chunk, volume, final_density, context, aquifer, default_block, false)
+}
+/// How far above 0 a layer's bound must stay below for it to be proven air.
+const PROOF_MARGIN: f64 = 1.0e-3;
+/// `fill_noise`, first proving air where it can (Calcite's `pre_sky_top`): every
+/// interpolated sampler's corners over the chunk are worked out and kept
+/// (`DensitySampler::prepare`), and from the top down each 8 blocks the final
+/// density's bound over every block above (`layer_bounds`) is checked. Blocks
+/// above the aquifer's `air_above_y` whose density is proven below 0 are air
+/// whatever it is, so the density is sampled only below the lowest such height,
+/// from the volume's bottom (every value the whole volume's, the corners read
+/// from those kept).
+pub fn fill_noise_proven<B: TerrainBlockStates>(
+    chunk: &mut TerrainChunk<'_, B>,
+    volume: DensityVolume,
+    final_density: &dyn DensitySampler,
+    context: &mut SamplerContext,
+    aquifer: &mut (impl TerrainAquifer + ?Sized),
+    default_block: BlockStateId,
+    prove: bool,
+) -> Result<(), TerrainError> {
+    let mut solid = None;
+    let proven = match aquifer.air_above_y() {
+        Some(limit) if prove && volume.steps() == [1; 3] => {
+            context.keep_corners(true);
+            match prove_air_from(final_density, context, volume, limit) {
+                Ok(proven) => {
+                    solid = prove_solid_tiles(final_density, context, volume, proven);
+                    proven
+                }
+                Err(error) => {
+                    context.keep_corners(false);
+                    return Err(error.into());
+                }
+            }
+        }
+        _ => None,
+    };
+    let result = fill_noise_from(
+        chunk,
+        volume,
+        final_density,
+        context,
+        aquifer,
+        default_block,
+        proven,
+        solid.as_ref(),
+    );
+    context.keep_corners(false);
+    result
+}
+fn prove_air_from(
+    final_density: &dyn DensitySampler,
+    context: &mut SamplerContext,
+    volume: DensityVolume,
+    limit: i32,
+) -> Result<Option<i32>, SampleError> {
+    final_density.prepare(context, volume)?;
+    let bottom = volume.minimum()[1];
+    let top = bottom + volume.sizes()[1] as i32 - 1;
+    let mut from = None;
+    let mut y = bottom + (top - bottom) / 8 * 8;
+    while y > limit && y > bottom {
+        match final_density.layer_bounds(context, volume, [y, top]) {
+            Some((_, high)) if high < -PROOF_MARGIN => {
+                from = Some(y);
+                y -= 8;
+            }
+            _ => break,
+        }
+    }
+    Ok(from)
+}
+/// Columns a side of a tile whose layers `prove_solid_tiles` proves, and blocks a layer.
+const TILE: i32 = 4;
+const TILE_LAYER: i32 = 8;
+/// For each 4x4-column tile of a 16x16 chunk (x, then z), the 8-block layers below
+/// the proven air (from the volume's bottom) whose density is proven above 0: the
+/// final density's least value over the layer's cells, from the interpolated
+/// samplers' kept corners, is past the margin. Such a block is the default block
+/// whatever its density, so the fill doesn't sample it. None where the corners'
+/// cells don't tile the layers (a partial fill would start inside a cell) or
+/// nothing is proven.
+/// Let go of this thread's density scratch (a worker idle for a while).
+pub(super) fn release_scratch() {
+    SCRATCH_DENSITY.with_borrow_mut(|scratch| *scratch = Vec::new());
+}
+fn prove_solid_tiles(
+    final_density: &dyn DensitySampler,
+    context: &SamplerContext,
+    volume: DensityVolume,
+    air_from: Option<i32>,
+) -> Option<[u64; 16]> {
+    let [sx, sy, sz] = volume.sizes();
+    let [bx, by, bz] = volume.minimum();
+    if sx != 16 || sz != 16 || volume.steps() != [1; 3] {
+        return None;
+    }
+    if !context.corner_grids_tile([bx, by, bz], [TILE, TILE_LAYER, TILE]) {
+        return None;
+    }
+    let top = air_from.unwrap_or(by.wrapping_add(sy as i32));
+    let layers = (i64::from(top) - i64::from(by)) / i64::from(TILE_LAYER);
+    if !(1..=64).contains(&layers) {
+        return None;
+    }
+    let mut masks = [0u64; 16];
+    for (tile, mask) in masks.iter_mut().enumerate() {
+        let (tx, tz) = ((tile % 4) as i32, (tile / 4) as i32);
+        let part = DensityVolume::new(
+            [TILE, sy as i32, TILE],
+            [bx + tx * TILE, by, bz + tz * TILE],
+            [1; 3],
+        )
+        .ok()?;
+        for layer in 0..layers as i32 {
+            let y = by + layer * TILE_LAYER;
+            if let Some((low, _)) = final_density.layer_bounds(context, part, [y, y + TILE_LAYER - 1])
+                && low > PROOF_MARGIN
+            {
+                *mask |= 1 << layer;
+            }
+        }
+    }
+    masks.iter().any(|&mask| mask != 0).then_some(masks)
+}
+#[allow(clippy::too_many_arguments)]
+fn fill_noise_from<B: TerrainBlockStates>(
+    chunk: &mut TerrainChunk<'_, B>,
+    volume: DensityVolume,
+    final_density: &dyn DensitySampler,
+    context: &mut SamplerContext,
+    aquifer: &mut (impl TerrainAquifer + ?Sized),
+    default_block: BlockStateId,
+    proven_air_from: Option<i32>,
+    solid: Option<&[u64; 16]>,
+) -> Result<(), TerrainError> {
     let size = volume.size();
     SCRATCH_DENSITY.with_borrow_mut(|scratch| {
         if scratch.len() < size {
@@ -611,6 +801,8 @@ pub fn fill_noise<B: TerrainBlockStates>(
             aquifer,
             default_block,
             &mut scratch[..size],
+            proven_air_from,
+            solid,
         )
     })
 }
@@ -623,6 +815,8 @@ fn fill_noise_inner<B: TerrainBlockStates>(
     aquifer: &mut (impl TerrainAquifer + ?Sized),
     default_block: BlockStateId,
     density: &mut [f32],
+    proven_air_from: Option<i32>,
+    solid: Option<&[u64; 16]>,
 ) -> Result<(), TerrainError> {
     let [sx, sy, sz] = volume.sizes();
     let [bx, by, bz] = volume.minimum();
@@ -639,7 +833,84 @@ fn fill_noise_inner<B: TerrainBlockStates>(
     }
     chunk.ensure_heightmap(HeightmapType::OceanFloorWg);
     chunk.ensure_heightmap(HeightmapType::WorldSurfaceWg);
-    final_density.sample_volume(context, density, volume)?;
+    let below_air = match proven_air_from {
+        Some(from) if from > by && from < by + sy as i32 => (from - by) as usize,
+        _ => sy,
+    };
+    if let Some(masks) = solid {
+        // Tile by tile: proven layers are 1 (above 0: the default block), the
+        // runs of layers between them sampled each on its own from a layer's
+        // first block (a cell's first corner), and above the proven air -1.
+        let proven = (below_air / TILE_LAYER as usize).min(64);
+        let is_proven = |mask: u64, y: usize| {
+            let layer = y / TILE_LAYER as usize;
+            layer < proven && mask >> layer & 1 == 1
+        };
+        let tile = TILE as usize;
+        let mut part_values = Vec::new();
+        for (index, &mask) in masks.iter().enumerate() {
+            let (tx, tz) = (index % 4 * tile, index / 4 * tile);
+            let mut y0 = 0;
+            while y0 < below_air {
+                let step = TILE_LAYER as usize;
+                if is_proven(mask, y0) {
+                    for z in tz..tz + tile {
+                        for x in tx..tx + tile {
+                            let base = (x + z * sx) * sy;
+                            density[base + y0..base + (y0 + step).min(below_air)].fill(1.0);
+                        }
+                    }
+                    y0 += step;
+                    continue;
+                }
+                let mut y1 = y0 + step;
+                while y1 < below_air && !is_proven(mask, y1) {
+                    y1 += step;
+                }
+                let y1 = y1.min(below_air);
+                let height = y1 - y0;
+                let part = DensityVolume::new(
+                    [TILE, height as i32, TILE],
+                    [bx + tx as i32, by + y0 as i32, bz + tz as i32],
+                    [1; 3],
+                )
+                .map_err(SampleError::from)?;
+                part_values.resize(part.size(), 0.0);
+                final_density.sample_volume(context, &mut part_values, part)?;
+                for z in 0..tile {
+                    for x in 0..tile {
+                        let from = (x + z * tile) * height;
+                        let base = (tx + x + (tz + z) * sx) * sy;
+                        density[base + y0..base + y1]
+                            .copy_from_slice(&part_values[from..from + height]);
+                    }
+                }
+                y0 = y1;
+            }
+        }
+        if below_air < sy {
+            for column in 0..sx * sz {
+                density[column * sy + below_air..(column + 1) * sy].fill(-1.0);
+            }
+        }
+    } else {
+    match proven_air_from {
+        Some(from) if from > by && from < by + sy as i32 => {
+            // Below the proven layers only; those above read as below 0.
+            let layers = (from - by) as usize;
+            let part = DensityVolume::new([16, layers as i32, 16], [bx, by, bz], [1; 3])
+                .map_err(SampleError::from)?;
+            let mut values = vec![0.0f32; part.size()];
+            final_density.sample_volume(context, &mut values, part)?;
+            for column in 0..sx * sz {
+                let to = &mut density[column * sy..(column + 1) * sy];
+                to[..layers].copy_from_slice(&values[column * layers..(column + 1) * layers]);
+                to[layers..].fill(-1.0);
+            }
+        }
+        _ => final_density.sample_volume(context, density, volume)?,
+    }
+    }
     let air_above = aquifer.air_above_y();
     // A non-air, non-fluid default block may be written as a run without asking
     // the aquifer or touching the heightmap below the run's top.

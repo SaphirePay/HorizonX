@@ -330,6 +330,26 @@ impl StructureState {
         self.build_starts(context, chunk, true)
             .expect("waits for another worker's build")
     }
+    /// `starts_at`, building other chunks' starts from `spare` that no one has
+    /// built while another worker builds `chunk`'s, and waiting once none is left.
+    fn starts_helping(
+        &self,
+        context: &mut impl super::structure::start::StartContext,
+        chunk: ChunkPos,
+        spare: &mut impl Iterator<Item = ChunkPos>,
+    ) -> Starts {
+        loop {
+            if let Some(starts) = self.build_starts(context, chunk, false) {
+                return starts;
+            }
+            match spare.find(|c| self.starts.get((c.x, c.z)).is_none()) {
+                Some(other) => {
+                    let _ = self.build_starts(context, other, false);
+                }
+                None => return self.starts_at(context, chunk),
+            }
+        }
+    }
     /// The starts a chunk saved (`structures.starts`), which vanilla loads with their pieces
     /// (`StructureStart.loadStaticStart`) so that the neighbours place the parts that cross
     /// into them and the beardifier shapes the terrain around them. A jigsaw start (villages,
@@ -636,8 +656,17 @@ impl StructureState {
             .map(|&at| self.build_starts(context, at, false))
             .collect();
         let mut out = Vec::new();
+        // While another worker builds a start this chunk needs, build those just
+        // past its reach that nobody has yet: each chunk's starts are built once
+        // and kept, so the neighbours' references take them later.
+        let mut spare = (chunk.x - 12..=chunk.x + 12)
+            .flat_map(|sx| (chunk.z - 12..=chunk.z + 12).map(move |sz| ChunkPos::new(sx, sz)))
+            .filter(|c| (c.x - chunk.x).abs() > 8 || (c.z - chunk.z).abs() > 8);
         for (&at, found) in around.iter().zip(found) {
-            let starts = found.unwrap_or_else(|| self.starts_at(context, at));
+            let starts = match found {
+                Some(starts) => starts,
+                None => self.starts_helping(context, at, &mut spare),
+            };
             for start in starts.iter() {
                 let b = start.bounding_box;
                 if b.max[0] >= bx && b.min[0] <= bx + 15 && b.max[2] >= bz && b.min[2] <= bz + 15 {

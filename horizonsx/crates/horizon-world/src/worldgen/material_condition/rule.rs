@@ -268,6 +268,33 @@ where
             }
         }
     }
+    /// The ore densities that gate this rule, and what it gives past them, when
+    /// it is made only of ore veins, empty rules and blocks: where each gate
+    /// density is at most 0 at a block, every vein gives `None` at its first
+    /// test, with no draw and nothing else read, so the rule gives its first
+    /// block after them (`Some(Some(block))`), or `None` (`Some(None)`).
+    /// Other rules have no gate (`None`).
+    fn ore_gate(&self, out: &mut Vec<usize>) -> Option<Option<BlockStateId>> {
+        match self {
+            Self::Empty => Some(None),
+            Self::Block(block) => Some(Some(*block)),
+            Self::OreVein { densities, .. } => {
+                if !out.contains(&densities[0]) {
+                    out.push(densities[0]);
+                }
+                Some(None)
+            }
+            Self::Sequence(children) => {
+                for child in children {
+                    if let Some(block) = child.ore_gate(out)? {
+                        return Some(Some(block));
+                    }
+                }
+                Some(None)
+            }
+            Self::Bandlands | Self::Condition { .. } => None,
+        }
+    }
     /// Whether applying this rule never gives `None` (only an error).
     fn always_produces(&self) -> bool {
         match self {
@@ -301,18 +328,53 @@ pub struct SurfaceVariants {
     /// The rule index per band (two per band, below then above the surface,
     /// when `surface`).
     rules: Vec<usize>,
+    /// Each variant's ore gate (`CompiledRule::ore_gate`), beside `rules`.
+    gates: Vec<Option<OreGate>>,
     pub surface: bool,
+}
+/// A variant rule made only of ore veins and blocks (`CompiledRule::ore_gate`):
+/// where every density of `densities` is at most 0 at a block, the rule gives
+/// `then` there.
+pub struct OreGate {
+    pub densities: Box<[usize]>,
+    pub then: Option<BlockStateId>,
+}
+/// The variant a block's rule is (`SurfaceVariants::slot_info`).
+pub struct VariantSlot<'a> {
+    pub rule: usize,
+    pub gate: Option<&'a OreGate>,
+    /// The lowest y of the variant's band: below it another variant applies.
+    pub band_low: i32,
 }
 impl SurfaceVariants {
     /// The rule for a block at `y`, `above` the preliminary surface (ignored
     /// unless `surface`).
     #[inline]
     pub fn rule(&self, y: i32, above: bool) -> usize {
+        self.rules[self.slot(y, above).0]
+    }
+    /// The rule for a block at `y` (as `rule`), its ore gate, and how far down
+    /// the same variant applies to blocks just as far above the surface.
+    #[inline]
+    pub fn slot_info(&self, y: i32, above: bool) -> VariantSlot<'_> {
+        let (slot, band) = self.slot(y, above);
+        VariantSlot {
+            rule: self.rules[slot],
+            gate: self.gates[slot].as_ref(),
+            band_low: if band == 0 {
+                i32::MIN
+            } else {
+                self.starts[band - 1]
+            },
+        }
+    }
+    #[inline]
+    fn slot(&self, y: i32, above: bool) -> (usize, usize) {
         let band = self.starts.partition_point(|&start| start <= y);
         if self.surface {
-            self.rules[band * 2 + usize::from(above)]
+            (band * 2 + usize::from(above), band)
         } else {
-            self.rules[band]
+            (band, band)
         }
     }
 }
@@ -358,11 +420,22 @@ where
                 variants.push(self.rules[index].specialize(facts));
             }
         }
+        let gates = variants
+            .iter()
+            .map(|variant| {
+                let mut densities = Vec::new();
+                variant.ore_gate(&mut densities).map(|then| OreGate {
+                    densities: densities.into_boxed_slice(),
+                    then,
+                })
+            })
+            .collect();
         let first = self.rules.len();
         self.rules.extend(variants);
         Ok(SurfaceVariants {
             starts,
             rules: (first..self.rules.len()).collect(),
+            gates,
             surface,
         })
     }
@@ -384,6 +457,27 @@ impl<R: RandomSource, S: MaterialSurfaceQueries> MaterialConditions<R, S> {
         let index = self.rules.len();
         self.rules.push(compiled);
         Ok(index)
+    }
+    /// Whether an ore gate holds at each block of the column at `x`, `z` from
+    /// `top` down, `mask[i]` for `top - i`: every gate density is at most 0
+    /// there, as the veins' first test reads it (a NaN proves nothing). False,
+    /// with `mask` unspecified, where a density isn't prefilled over the run.
+    pub fn gate_mask(&self, gate: &[usize], x: i32, z: i32, top: i32, mask: &mut [bool]) -> bool {
+        mask.fill(true);
+        let low = top.wrapping_sub(mask.len() as i32).wrapping_add(1);
+        for &density in gate {
+            let Some((values, first)) = self.context.surface.density_column(density, x, z) else {
+                return false;
+            };
+            if low < first || top >= first.saturating_add(values.len() as i32) {
+                return false;
+            }
+            let base = (top - first) as usize;
+            for (i, holds) in mask.iter_mut().enumerate() {
+                *holds &= values[base - i] <= 0.0;
+            }
+        }
+        true
     }
     /// Predicates read the worker's updated context. Position arguments are
     /// forwarded to block-producing rules independently, as in vanilla.

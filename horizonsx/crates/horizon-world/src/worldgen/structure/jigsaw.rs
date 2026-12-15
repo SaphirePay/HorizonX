@@ -528,6 +528,11 @@ impl std::fmt::Debug for Pools {
     }
 }
 impl Pools {
+    /// Let go of the decoded pools: decoded again from the same JSON when next asked for. Starts already
+    /// built keep the elements they hold.
+    pub fn forget_decoded(&self) {
+        *self.decoded.write().unwrap() = HashMap::new();
+    }
     pub fn new(raw: BTreeMap<String, String>) -> Self {
         Self {
             raw,

@@ -250,6 +250,10 @@ impl TreeBlocks {
             .is_some_and(|value| value & flag != 0)
     }
     /// BlockState.is(Block): same block, any properties.
+    /// How many states the registry has.
+    pub(crate) fn state_count(&self) -> usize {
+        self.flags.len()
+    }
     pub(crate) fn same_block(&self, a: BlockStateId, b: BlockStateId) -> bool {
         self.block.get(a.0 as usize) == self.block.get(b.0 as usize)
     }

@@ -128,7 +128,33 @@ pub struct NoiseBasedAquifer<P, F, B> {
     cached_h: [i32; 12],
     cached_py: [i32; 12],
     cached_indices: [usize; 12],
+    /// What's known of each grid cell's band, the twelve cells a block in it
+    /// looks at (`Band`), by the cell's grid index.
+    bands: Vec<Band>,
 }
+/// The twelve cells about a grid cell, the ones `compute_substance` looks at
+/// for a block in it, once two blocks have asked: all with one fluid status,
+/// or not and the highest of their levels.
+#[derive(Clone, Copy, Debug)]
+struct Band {
+    kind: u8,
+    hits: u8,
+    level: i32,
+    state: BlockStateId,
+}
+impl Default for Band {
+    fn default() -> Self {
+        Self {
+            kind: BAND_UNKNOWN,
+            hits: 0,
+            level: 0,
+            state: BlockStateId(0),
+        }
+    }
+}
+const BAND_UNKNOWN: u8 = 0;
+const BAND_MIXED: u8 = 1;
+const BAND_UNIFORM: u8 = 2;
 impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquifer<P, F, B> {
     /// The positional factory is the caller's aquifer factory, not the world's
     /// unmodified factory. Every sampler uses the caller's shared context.
@@ -139,6 +165,21 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         blocks: B,
         volume: DensityVolume,
         context: &mut SamplerContext,
+    ) -> Result<Self, AquiferError> {
+        Self::new_with_surfaces(samplers, picker, random, blocks, volume, context, HashMap::new())
+    }
+    /// `new`, starting from surface levels already known (`take_surfaces` of an
+    /// aquifer before it): a column's level is the same whichever chunk asks,
+    /// for a chunk whose surface reads no structure or old chunk (Calcite's
+    /// D297), and the chunks about one ask for most of the same columns.
+    pub fn new_with_surfaces(
+        samplers: AquiferSamplers,
+        picker: P,
+        random: F,
+        blocks: B,
+        volume: DensityVolume,
+        context: &mut SamplerContext,
+        surfaces: HashMap<i64, i32>,
     ) -> Result<Self, AquiferError> {
         let low = volume.minimum();
         let high = volume.maximum();
@@ -175,6 +216,11 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             .try_reserve_exact(count)
             .map_err(|_| AquiferError::Allocation)?;
         locations.resize(count, i64::MAX);
+        let mut bands = Vec::new();
+        bands
+            .try_reserve_exact(count)
+            .map_err(|_| AquiferError::Allocation)?;
+        bands.resize(count, Band::default());
         let mut result = Self {
             samplers,
             picker,
@@ -185,7 +231,7 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             size_z: sizes[2],
             statuses,
             locations,
-            surfaces: HashMap::new(),
+            surfaces,
             neighborhood: None,
             skip_above_y: 0,
             schedule: false,
@@ -194,6 +240,7 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             cached_h: [0; 12],
             cached_py: [0; 12],
             cached_indices: [0; 12],
+            bands,
         };
         let max_surface = result
             .max_surface_level(
@@ -215,6 +262,10 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             .iter()
             .copied()
             .zip(self.statuses.iter().copied())
+    }
+    /// The surface levels it found, for the next chunk's aquifer (`new_with_surfaces`).
+    pub fn take_surfaces(&mut self) -> HashMap<i64, i32> {
+        std::mem::take(&mut self.surfaces)
     }
     pub fn cached_surfaces(&self) -> impl Iterator<Item = (i64, i32)> + '_ {
         self.surfaces.iter().map(|(key, value)| (*key, *value))
@@ -283,6 +334,27 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         )?;
         if volume.size() > 2_097_152 {
             return Err(AquiferError::InvalidGrid);
+        }
+        // Every column known already: the same levels, not sampled again.
+        let mut known = Some(i32::MIN);
+        'columns: for z in 0..sizes[1] {
+            for x in 0..sizes[0] {
+                let key = ChunkPos::new(
+                    low[0].wrapping_add(x).wrapping_shl(2),
+                    low[1].wrapping_add(z).wrapping_shl(2),
+                )
+                .pack();
+                match (known, self.surfaces.get(&key)) {
+                    (Some(maximum), Some(&level)) => known = Some(maximum.max(level)),
+                    _ => {
+                        known = None;
+                        break 'columns;
+                    }
+                }
+            }
+        }
+        if let Some(maximum) = known {
+            return Ok(maximum);
         }
         let mut buffer = Vec::new();
         buffer
@@ -542,6 +614,15 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             }
             self.neighborhood = Some((grid, entries));
         }
+        // A band whose twelve cells share one fluid status gives that status's
+        // block: the nearest cell's, with every pressure between two of them 0
+        // and nothing to schedule. Five or more above every level of a band,
+        // every pressure is at most -4.4, so the block is the nearest cell's,
+        // air. Both as working it out in full gives (Calcite's D-notes).
+        if let Some(found) = self.band_shortcut(context, grid, y, [x, z])? {
+            self.schedule = false;
+            return Ok(Some(found));
+        }
         if x != self.cached_col[0] || z != self.cached_col[1] || grid[1] != self.cached_y_anchor {
             self.cached_col = [x, z];
             self.cached_y_anchor = grid[1];
@@ -635,6 +716,72 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
                 && similarity(distances[0], distances[3]) >= FLOWING_UPDATE_SIMILARITY
                 && a != self.status(context, indices[3])?);
         Ok(Some(candidate))
+    }
+}
+impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquifer<P, F, B> {
+    /// `compute_substance`'s block from the band of grid cell `grid` alone,
+    /// where its cells prove it (`Band`); `None` to work it out in full. A
+    /// band's statuses are found the second time a block in it asks.
+    fn band_shortcut(
+        &mut self,
+        context: &mut SamplerContext,
+        grid: [i32; 3],
+        y: i32,
+        [x, z]: [i32; 2],
+    ) -> Result<Option<BlockStateId>, AquiferError> {
+        let Ok(at) = self.grid_index(grid) else {
+            return Ok(None);
+        };
+        let mut band = self.bands[at];
+        if band.kind == BAND_UNKNOWN {
+            band.hits = band.hits.saturating_add(1);
+            if band.hits >= 2 {
+                let entries = self
+                    .neighborhood
+                    .as_ref()
+                    .expect("populated neighborhood")
+                    .1;
+                let first = self.status(context, entries[0].0)?;
+                let (mut uniform, mut highest) = (true, first.level);
+                for &(index, _) in &entries[1..] {
+                    let status = self.status(context, index)?;
+                    uniform &= status == first;
+                    highest = highest.max(status.level);
+                }
+                if uniform {
+                    band.kind = BAND_UNIFORM;
+                    band.level = first.level;
+                    band.state = first.state;
+                } else {
+                    band.kind = BAND_MIXED;
+                    band.level = highest;
+                }
+            }
+            self.bands[at] = band;
+        }
+        let air = self.blocks.air();
+        match band.kind {
+            BAND_UNIFORM => {
+                let found = FluidStatus {
+                    level: band.level,
+                    state: band.state,
+                }
+                .at(y, air);
+                // Water over lava is worked out in full, as it schedules.
+                if self.blocks.is_water(found)
+                    && self.blocks.is_lava(
+                        self.picker
+                            .compute([x, y.wrapping_sub(1), z])
+                            .at(y.wrapping_sub(1), air),
+                    )
+                {
+                    return Ok(None);
+                }
+                Ok(Some(found))
+            }
+            BAND_MIXED if i64::from(y) >= i64::from(band.level) + 5 => Ok(Some(air)),
+            _ => Ok(None),
+        }
     }
 }
 fn similarity(a: i32, b: i32) -> f64 {

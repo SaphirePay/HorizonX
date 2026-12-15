@@ -40,12 +40,71 @@ enum Spread {
 }
 const ALL_SPREADS: [Spread; 3] = [Spread::SamePosition, Spread::SamePlane, Spread::WrapAround];
 
+/// `NON_CORNER_NEIGHBOURS`: the 18 offsets in `betweenClosed` order (x, then
+/// y, then z) with at least one coordinate 0, the block itself left out.
+const NON_CORNER_NEIGHBOURS: [[i32; 3]; 18] = {
+    let mut out = [[0; 3]; 18];
+    let mut n = 0;
+    let mut z = -1;
+    while z <= 1 {
+        let mut y = -1;
+        while y <= 1 {
+            let mut x = -1;
+            while x <= 1 {
+                if (x == 0 || y == 0 || z == 0) && !(x == 0 && y == 0 && z == 0) {
+                    out[n] = [x, y, z];
+                    n += 1;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        z += 1;
+    }
+    out
+};
+/// The directions of a face mask in `Direction::ALL`'s order, written into `buffer`.
+fn faces_of(mask: Option<u8>, buffer: &mut [Direction; 6]) -> Option<&[Direction]> {
+    let mask = mask?;
+    let mut n = 0;
+    for d in Direction::ALL {
+        if mask >> d as u8 & 1 != 0 {
+            buffer[n] = d;
+            n += 1;
+        }
+    }
+    Some(&buffer[..n])
+}
+/// A block tag's states as a table by state, for a test with no tree walk.
+#[derive(Clone)]
+struct StateSet(Arc<[bool]>);
+impl StateSet {
+    fn of(set: &BTreeSet<BlockStateId>, states: usize) -> Self {
+        let mut table = vec![false; states];
+        for state in set {
+            if let Some(slot) = table.get_mut(state.0 as usize) {
+                *slot = true;
+            }
+        }
+        Self(table.into())
+    }
+    fn contains(&self, state: &BlockStateId) -> bool {
+        self.0.get(state.0 as usize).copied().unwrap_or(false)
+    }
+}
+impl std::fmt::Debug for StateSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StateSet")
+    }
+}
 struct Cursor {
     pos: [i32; 3],
     charge: i32,
     update_delay: i32,
     decay_delay: i32,
-    facings: Option<Vec<Direction>>,
+    /// The faces of the state it stood on, a bit per `Direction`, where that was
+    /// sculk or a vein.
+    facings: Option<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -61,10 +120,13 @@ pub struct SculkPatchFeature {
     sensor: BlockStateId,
     water: BlockStateId,
     air: BlockStateId,
-    replaceable_world_gen: Arc<BTreeSet<BlockStateId>>,
-    replaceable: Arc<BTreeSet<BlockStateId>>,
-    inhibitors: Arc<BTreeSet<BlockStateId>>,
+    replaceable_world_gen: StateSet,
+    replaceable: StateSet,
+    inhibitors: StateSet,
     blocks: Arc<TreeBlocks>,
+    /// Each state's faces (`has_face`), a bit per `Direction`, worked out once
+    /// from its properties rather than by name at every test.
+    faces: Arc<[u8]>,
 }
 impl SculkPatchFeature {
     pub(crate) fn decode(
@@ -84,8 +146,11 @@ impl SculkPatchFeature {
                 .default_state(name)
                 .ok_or_else(|| DecodeError::Registry(format!("missing sculk block {name}")))
         };
-        let tag = |name: &str| -> Arc<BTreeSet<BlockStateId>> {
-            bindings.tags.get(name).cloned().unwrap_or_default()
+        let tag = |name: &str| -> StateSet {
+            StateSet::of(
+                &bindings.tags.get(name).cloned().unwrap_or_default(),
+                registry.len(),
+            )
         };
         let blocks = bindings.tree_blocks()?;
         let shrieker = blocks
@@ -106,6 +171,17 @@ impl SculkPatchFeature {
             replaceable_world_gen: tag("minecraft:sculk_replaceable_world_gen"),
             replaceable: tag("minecraft:sculk_replaceable"),
             inhibitors: tag("minecraft:sculk_growth_inhibitors"),
+            faces: (0..blocks.state_count())
+                .map(|id| {
+                    Direction::ALL.into_iter().fold(0u8, |mask, face| {
+                        let has = blocks
+                            .properties
+                            .value(BlockStateId(id as u32), tb::direction_name(face))
+                            == Some("true");
+                        mask | (u8::from(has) << face as u8)
+                    })
+                })
+                .collect(),
             blocks,
         })
     }
@@ -119,6 +195,9 @@ impl SculkPatchFeature {
         }
     }
     fn has_face(&self, state: BlockStateId, face: Direction) -> bool {
+        if let Some(mask) = self.faces.get(state.0 as usize) {
+            return mask >> face as u8 & 1 != 0;
+        }
         self.blocks
             .properties
             .value(state, tb::direction_name(face))
@@ -241,13 +320,14 @@ impl SculkPatchFeature {
         }
         let mut state = read(world, cursor.pos)?;
         let mut behaviour = self.behaviour(state);
+        let mut faces_buffer = [Direction::Down; 6];
         if spread_veins
             && self.attempt_spread_vein(
                 world,
                 behaviour,
                 cursor.pos,
                 state,
-                cursor.facings.as_deref(),
+                faces_of(cursor.facings, &mut faces_buffer).as_deref(),
             )?
             && behaviour != Behaviour::Sculk
         {
@@ -277,7 +357,7 @@ impl SculkPatchFeature {
                 Direction::ALL
                     .into_iter()
                     .filter(|d| self.has_face(state, *d))
-                    .collect(),
+                    .fold(0u8, |mask, d| mask | 1 << d as u8),
             );
         }
         cursor.decay_delay = match behaviour {
@@ -385,18 +465,24 @@ impl SculkPatchFeature {
                             direction.opposite(),
                         ),
                     };
-                    if self.can_spread_into(world, pos, candidate.0, candidate.1)? {
-                        target = Some(candidate);
+                    if let Some(old) = self.spread_target(world, pos, candidate.0, candidate.1)? {
+                        target = Some((candidate.0, candidate.1, old));
                         break;
                     }
                 }
-                let Some((target, face_to)) = target else {
+                let Some((target, face_to, old)) = target else {
                     continue;
                 };
-                let old = read(world, target)?;
-                let Some(new) = self.state_for_placement(world, old, target, face_to)? else {
-                    continue;
+                // `getStateForPlacement` on the block `spread_target` just found valid
+                // for the face, nothing changed since: the vein with that face.
+                let base = if self.is_vein(old) {
+                    old
+                } else if self.blocks.has(old, tb::WATER_SOURCE) {
+                    self.blocks.waterlogged(self.vein, true)
+                } else {
+                    self.vein
                 };
+                let new = self.with_face(base, face_to, true)?;
                 world.mark_postprocessing(target).map_err(query)?;
                 if write(world, target, new, 2)? {
                     count += 1;
@@ -443,10 +529,37 @@ impl SculkPatchFeature {
         target: [i32; 3],
         face: Direction,
     ) -> TreeResult<bool, W::Error> {
+        Ok(self.spread_target(world, source, target, face)?.is_some())
+    }
+    /// `canSpreadInto`, giving the target's state where it can.
+    fn spread_target<W: FeatureWorld + PlacementContext>(
+        &self,
+        world: &mut W,
+        source: [i32; 3],
+        target: [i32; 3],
+        face: Direction,
+    ) -> TreeResult<Option<BlockStateId>, W::Error> {
+        // Every test reads and nothing changes, so the target's own come first:
+        // most targets are stone, which needs no other block read (as Calcite).
         let existing = read(world, target)?;
+        if self.blocks.has(existing, tb::ANY_FLUID) && !self.blocks.has(existing, tb::WATER_SOURCE)
+        {
+            return Ok(None);
+        }
+        if self.blocks.has(existing, tb::FIRE) {
+            return Ok(None);
+        }
+        let replaceable = self.blocks.has(existing, tb::REPLACEABLE)
+            || self.blocks.is_air(existing)
+            || self.is_vein(existing)
+            || (self.blocks.has(existing, tb::WATER_BLOCK)
+                && self.blocks.has(existing, tb::WATER_SOURCE));
+        if !replaceable {
+            return Ok(None);
+        }
         let against = read(world, tb::relative(target, face, 1))?;
         if self.blocks.has(against, tb::SCULK_BLOCKER) {
-            return Ok(false);
+            return Ok(None);
         }
         if tb::dist_manhattan(source, target) == 2 {
             let neighbor = tb::relative(source, face.opposite(), 1);
@@ -455,22 +568,12 @@ impl SculkPatchFeature {
                 .state_face_sturdy(state, neighbor, face)
                 .map_err(query)?
             {
-                return Ok(false);
+                return Ok(None);
             }
         }
-        if self.blocks.has(existing, tb::ANY_FLUID) && !self.blocks.has(existing, tb::WATER_SOURCE)
-        {
-            return Ok(false);
-        }
-        if self.blocks.has(existing, tb::FIRE) {
-            return Ok(false);
-        }
-        let replaceable = self.blocks.has(existing, tb::REPLACEABLE)
-            || self.blocks.is_air(existing)
-            || self.is_vein(existing)
-            || (self.blocks.has(existing, tb::WATER_BLOCK)
-                && self.blocks.has(existing, tb::WATER_SOURCE));
-        Ok(replaceable && self.valid_for_placement(world, existing, target, face)?)
+        Ok(self
+            .valid_for_placement(world, existing, target, face)?
+            .then_some(existing))
     }
     fn attempt_use_charge<W: FeatureWorld + PlacementContext, R: RandomSource>(
         &self,
@@ -642,16 +745,7 @@ impl SculkPatchFeature {
         origin: [i32; 3],
     ) -> TreeResult<Option<[i32; 3]>, W::Error> {
         // NON_CORNER_NEIGHBOURS in betweenClosed order (x, then y, then z).
-        let mut offsets = Vec::with_capacity(18);
-        for z in -1..=1 {
-            for y in -1..=1 {
-                for x in -1..=1 {
-                    if (x == 0 || y == 0 || z == 0) && (x, y, z) != (0, 0, 0) {
-                        offsets.push([x, y, z]);
-                    }
-                }
-            }
-        }
+        let mut offsets = NON_CORNER_NEIGHBOURS;
         tb::shuffle(&mut offsets, random)?;
         let mut best = pos;
         for o in offsets {

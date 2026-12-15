@@ -19,7 +19,7 @@ use super::{
     biome_source::{BiomeSourceCatalog, ResolvedBiomeSource},
     biome_temperature::{BiomeTemperature, BiomeTemperatureSettings},
     carver::{CarverCatalog, WorldCarver, generate_carving_mask},
-    carving::{CarvingBlocks, apply_carving_mask},
+    carving::{CarvingBlocks, apply_carving_mask_with_plane},
     climate::{ClimateSampler, decode_parameter, quantize},
     decode_noise,
     density::DensityRegistry,
@@ -29,14 +29,16 @@ use super::{
         MaterialRuleError, MaterialRuleLibrary, MaterialSurfaceQueries,
     },
     material_extensions::{ExtensionBlocks, ExtensionNoises, MaterialExtensions},
-    material_stage::{SurfaceInputs, TopMaterialInputs, build_surface},
+    material_stage::{SurfaceInputs, TopMaterialInputs, build_surface_keeping_plane},
     material_surface::{ClayBandBlocks, MaterialSurface},
     overrides::{self, WorldgenOverrides},
     router::{NoiseRouter, RouterField, RouterSamplers},
     settings::NoiseSettings,
     spawn_finder::{SpawnTargetPoint, find_spawn_position},
     tags::TagDefinitions,
-    terrain::{PreLightChunkStage, TerrainAquifer, TerrainBlockStates, TerrainChunk, fill_noise},
+    terrain::{
+        PreLightChunkStage, TerrainAquifer, TerrainBlockStates, TerrainChunk, fill_noise_proven,
+    },
 };
 use crate::{
     heightmap::{HeightmapState, HeightmapType},
@@ -980,6 +982,9 @@ impl ChunkWork {
     }
 }
 
+/// The most surface levels a worker keeps; past it, it starts again.
+const SURFACE_LEVELS_KEPT: usize = 1 << 13;
+
 type BiomeCache = Mutex<BiomeChunks>;
 
 /// The biomes of recently generated chunks, which their neighbours' noise, surface and structures read again:
@@ -1602,6 +1607,9 @@ where
             .structures
             .as_ref()
             .and_then(|s| s.beardifier(&references, pos));
+        // No structure or old chunk here: the surface levels its aquifer finds are
+        // every chunk's, so a worker keeps them from chunk to chunk.
+        let plain = beard.is_none() && blender.is_empty();
         if beard.is_some() || !blender.is_empty() {
             let mut fields = horizon_core::density::WorldFields::default();
             if let Some(beard) = beard {
@@ -1630,9 +1638,18 @@ where
         }
         worker.timings.structures += lap(&mut clock);
         worker.timings.noise += lap(&mut clock);
+        let surfaces = if plain {
+            let mut kept = std::mem::take(&mut worker.surface_levels);
+            if kept.len() > SURFACE_LEVELS_KEPT {
+                kept.clear();
+            }
+            kept
+        } else {
+            HashMap::new()
+        };
         let mut aquifer: Box<dyn TerrainAquifer> = match &self.aquifer {
             Some(samplers) => Box::new(
-                NoiseBasedAquifer::new(
+                NoiseBasedAquifer::new_with_surfaces(
                     AquiferSamplers::new(samplers.clone()),
                     self.picker,
                     self.root
@@ -1641,6 +1658,7 @@ where
                     RegistryAquiferBlockStates::new(data.registry).map_err(stage("aquifer"))?,
                     volume,
                     context,
+                    surfaces,
                 )
                 .map_err(stage("aquifer"))?,
             ),
@@ -1650,19 +1668,25 @@ where
             )),
         };
         worker.timings.noise += lap(&mut clock);
-        fill_noise(
+        // A plain chunk's interpolated corners are its positions' alone: its edges
+        // are read from and kept for this worker's neighbouring chunks.
+        context.share_edges(plain);
+        let filled = fill_noise_proven(
             &mut chunk,
             volume,
             self.router.get(RouterField::FinalDensity).as_ref(),
             context,
             aquifer.as_mut(),
             self.settings.default_block,
-        )
-        .map_err(stage("noise"))?;
+            true,
+        );
+        context.share_edges(false);
+        filled.map_err(stage("noise"))?;
         let generation = self.generation();
         worker.timings.noise += lap(&mut clock);
+        let mut surface_plane = None;
         if !self.identity_end_surface(pos) {
-            build_surface(
+            surface_plane = build_surface_keeping_plane(
                 &mut chunk,
                 self.rule.clone(),
                 SurfaceInputs::<R, _> {
@@ -1703,7 +1727,7 @@ where
                 self.router.get(RouterField::Erosion).as_ref(),
             );
             let mut biome_context = SamplerContext::default();
-            apply_carving_mask(
+            apply_carving_mask_with_plane(
                 &mut chunk,
                 &mask,
                 self.rule.clone(),
@@ -1720,6 +1744,7 @@ where
                     preliminary_surface: self.preliminary.clone(),
                     density_context: context,
                 },
+                surface_plane,
                 aquifer.as_mut(),
                 &data.carving_blocks,
                 |[x, y, z]| blender.carving_filter(x, y, z).unwrap_or(true),
@@ -1727,6 +1752,9 @@ where
             .map_err(stage("carvers"))?;
         }
         worker.timings.carvers += lap(&mut clock);
+        if plain && let Some(kept) = aquifer.take_surface_levels() {
+            worker.surface_levels = kept;
+        }
         chunk
             .prime_heightmaps(&[
                 HeightmapType::MotionBlocking,
@@ -2320,6 +2348,9 @@ pub struct StageTimings {
 pub(super) struct WorkerState {
     pub(super) temperatures: Vec<BiomeTemperature>,
     terrain_context: SamplerContext,
+    /// The surface levels of the columns this worker's plain chunks' aquifers
+    /// found (`NoiseBasedAquifer::new_with_surfaces`).
+    surface_levels: HashMap<i64, i32>,
     biome_context: SamplerContext,
     carver_context: SamplerContext,
     /// Seed/dimension-bound lookups avoid the shared mutex for overlapping
@@ -2406,6 +2437,8 @@ trait SeededPipeline: Send + Sync {
         pieces: &[serde_json::Value],
     ) -> Result<(), String>;
     fn forget_structure_starts(&self);
+    /// Let go of the caches that only speed generation up (`OverworldGenerator::trim_caches`).
+    fn trim_caches(&self);
     fn ring_positions(&self, worker: &mut WorkerState, set: &str) -> Option<Vec<ChunkPos>>;
     fn spawn_position(&self) -> Result<[i32; 2], GeneratorError>;
     fn region_random(&self, center: ChunkPos) -> Box<dyn super::structure::legacy::PieceRandom>;
@@ -2551,6 +2584,15 @@ where
     fn forget_structure_starts(&self) {
         if let Some(structures) = &self.structures {
             structures.forget_starts();
+        }
+    }
+    fn trim_caches(&self) {
+        // Worked out again from the seed when asked: nothing a chunk reads changes.
+        *self.biome_cache.lock().unwrap() = BiomeChunks::default();
+        *self.carver_cache.lock().unwrap() = HashMap::new();
+        if let Some(structures) = &self.structures {
+            structures.registry.pools.forget_decoded();
+            structures.resources.forget_templates();
         }
     }
     fn ring_positions(&self, worker: &mut WorkerState, set: &str) -> Option<Vec<ChunkPos>> {
@@ -3225,6 +3267,12 @@ pub struct OverworldGenerator {
     noise_clamped: Option<(NoiseSettings, NoiseSettings)>,
 }
 impl OverworldGenerator {
+    /// Let go of the caches that only speed generation up (the neighbours' biome chunks, the carvers' corner
+    /// biomes): a server that has stopped generating gives their memory back. They fill again as chunks
+    /// generate; every chunk is what it would have been.
+    pub fn trim_caches(&self) {
+        self.pipeline.trim_caches();
+    }
     /// The chunks an older version generated, which new chunks blend with
     /// (`Blender.of`); set once, before chunks are generated.
     pub fn set_old_world(&self, world: Arc<dyn super::blending::OldWorld>) {
@@ -3496,6 +3544,7 @@ impl OverworldGenerator {
                     .map(|s| BiomeTemperature::new(*s))
                     .collect(),
                 terrain_context: SamplerContext::cached(),
+                surface_levels: HashMap::new(),
                 biome_context: SamplerContext::cached(),
                 carver_context: SamplerContext::default(),
                 carver_biomes: HashMap::new(),
@@ -3680,6 +3729,13 @@ impl GeneratorWorker {
         state.carver_biomes = HashMap::new();
         state.structure_biomes = HashMap::new();
         state.heights = HashMap::new();
+        state.surface_levels = HashMap::new();
+        for temperature in &mut state.temperatures {
+            *temperature = BiomeTemperature::new(temperature.settings());
+        }
+        // This thread's own scratch, as `release` runs on the worker's thread.
+        super::terrain::release_scratch();
+        super::climate::release_memo();
     }
 }
 

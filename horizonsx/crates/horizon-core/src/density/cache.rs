@@ -82,6 +82,12 @@ impl CachingDensitySampler {
     }
 }
 impl DensitySampler for CachingDensitySampler {
+    fn prepare(&self, context: &mut SamplerContext, volume: DensityVolume) -> Result<(), SampleError> {
+        self.input.prepare(context, volume)
+    }
+    fn layer_bounds(&self, context: &SamplerContext, volume: DensityVolume, y: [i32; 2]) -> Option<(f64, f64)> {
+        self.input.layer_bounds(context, volume, y)
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,
@@ -124,6 +130,21 @@ impl DensitySampler for CachingDensitySampler {
         let cell = &mut context.caches.as_mut().unwrap()[self.id];
         if cell.volume == Some(volume) {
             buffer.copy_from_slice(&cell.buffer);
+            return Ok(());
+        }
+        // Some layers of the volume kept (a choice on the height fills a side
+        // over its layers alone, `y_slab`): each point is what sampling them
+        // anew gives, so they're copied out.
+        if let Some(kept) = cell.volume
+            && let Some(start) = kept.y_slab_in(volume)
+        {
+            let [sx, layers, sz] = volume.sizes();
+            let kept_layers = kept.sizes()[1];
+            for column in 0..sx * sz {
+                let from = column * kept_layers + start;
+                buffer[column * layers..(column + 1) * layers]
+                    .copy_from_slice(&cell.buffer[from..from + layers]);
+            }
             return Ok(());
         }
         let mut cached = std::mem::take(&mut cell.buffer);

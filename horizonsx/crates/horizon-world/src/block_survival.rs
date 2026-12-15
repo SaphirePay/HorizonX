@@ -194,6 +194,10 @@ pub struct BlockSurvivalRegistry<'r> {
     fluid_tags: [u8; 5],
     bubble_up: BTreeSet<BlockStateId>,
     bubble_down: BTreeSet<BlockStateId>,
+    /// `can_attach`'s collision test of a state's face, `state * 6 + face`:
+    /// 0 not yet worked out, 1 no, 2 yes. Kept only for a state whose collision
+    /// shape is the cached one, the same at every position.
+    attach_faces: Box<[std::sync::atomic::AtomicU8]>,
 }
 impl<'r> BlockSurvivalRegistry<'r> {
     pub fn new(
@@ -457,6 +461,9 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 })
         };
         Ok(Self {
+            attach_faces: (0..registry.len() * 6)
+                .map(|_| std::sync::atomic::AtomicU8::new(0))
+                .collect(),
             registry,
             support,
             collision,
@@ -598,13 +605,28 @@ impl<'r> BlockSurvivalRegistry<'r> {
         {
             return Ok(true);
         }
+        use std::sync::atomic::Ordering::Relaxed;
+        let memo = self.attach_faces.get(neighbor.0 as usize * 6 + face as usize);
+        match memo.map(|m| m.load(Relaxed)) {
+            Some(1) => return Ok(false),
+            Some(2) => return Ok(true),
+            _ => {}
+        }
+        let cached = matches!(
+            self.collision.cached_shapes().cached_shape(neighbor),
+            Ok(Some(_))
+        );
         let shape = self
             .collision
             .collision_shape(world, neighbor, at)
             .map_err(SurvivalError::Collision)?;
-        SupportType::Full
+        let supported = SupportType::Full
             .is_supporting(&shape, face)
-            .map_err(|error| SurvivalError::Registry(invalid(error.to_string())))
+            .map_err(|error| SurvivalError::Registry(invalid(error.to_string())))?;
+        if cached && let Some(memo) = memo {
+            memo.store(if supported { 2 } else { 1 }, Relaxed);
+        }
+        Ok(supported)
     }
     fn is_named(&self, state: BlockStateId, name: &str) -> bool {
         self.registry.state(state).unwrap().name == name

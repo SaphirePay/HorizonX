@@ -44,6 +44,12 @@ pub trait MaterialSurfaceQueries {
     fn density(&mut self, _index: usize, _position: BlockPos) -> Result<f32, MaterialRuleError> {
         Err(MaterialRuleError::MissingDensityProvider)
     }
+    /// Density `index` over the column at `x`, `z` as `density` reads it, where
+    /// it was prefilled: the values lowest y first and the y of the first.
+    /// `None` where `density` would sample instead.
+    fn density_column(&self, _index: usize, _x: i32, _z: i32) -> Option<(&[f32], i32)> {
+        None
+    }
     fn preliminary_surface(&mut self, _position: BlockPos) -> Result<f32, MaterialRuleError> {
         Err(MaterialRuleError::MissingDensityProvider)
     }
@@ -98,6 +104,9 @@ impl<T: MaterialSurfaceQueries + ?Sized> MaterialSurfaceQueries for &mut T {
     }
     fn density(&mut self, index: usize, position: BlockPos) -> Result<f32, MaterialRuleError> {
         (**self).density(index, position)
+    }
+    fn density_column(&self, index: usize, x: i32, z: i32) -> Option<(&[f32], i32)> {
+        (**self).density_column(index, x, z)
     }
     fn preliminary_surface(&mut self, position: BlockPos) -> Result<f32, MaterialRuleError> {
         (**self).preliminary_surface(position)

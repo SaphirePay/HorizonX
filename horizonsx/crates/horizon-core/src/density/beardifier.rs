@@ -168,6 +168,79 @@ impl Beardifier {
         self.kernel_junctions = junctions;
         self
     }
+    /// The pieces and junctions whose terms can be other than 0 in the column at
+    /// `x`, `z`, in order: a bury reaches under 6 blocks across, a beard and an
+    /// encapsulation under 12 (`bury` is 0 from a squared distance of 36, `beard`
+    /// outside its kernel's 24 blocks).
+    fn reaching(&self, x: i32, z: i32, pieces: &mut Vec<usize>, junctions: &mut Vec<usize>) {
+        pieces.clear();
+        junctions.clear();
+        for (index, piece) in self.pieces.iter().enumerate() {
+            let low = piece.bounds.minimum;
+            let high = piece.bounds.maximum;
+            let dx = i64::from(0.max(low[0].wrapping_sub(x).max(x.wrapping_sub(high[0]))));
+            let dz = i64::from(0.max(low[2].wrapping_sub(z).max(z.wrapping_sub(high[2]))));
+            let reaches = match piece.adjustment {
+                TerrainAdjustment::None => false,
+                TerrainAdjustment::Bury => dx * dx + dz * dz < 36,
+                TerrainAdjustment::Encapsulate => dx * dx + dz * dz < 144,
+                TerrainAdjustment::BeardThin | TerrainAdjustment::BeardBox => dx < 12 && dz < 12,
+            };
+            if reaches {
+                pieces.push(index);
+            }
+        }
+        for (index, junction) in self.junctions.iter().enumerate() {
+            let dx = x.wrapping_sub(junction.source_x);
+            let dz = z.wrapping_sub(junction.source_z);
+            if (-12..12).contains(&dx) && (-12..12).contains(&dz) {
+                junctions.push(index);
+            }
+        }
+    }
+    /// `sample_unchecked` over the pieces and junctions `reaching` found for the
+    /// point's column, with no mods' kernels.
+    fn sample_reaching(&self, [x, y, z]: [i32; 3], pieces: &[usize], junctions: &[usize]) -> f32 {
+        let mut value = 0.;
+        let kernel = kernel();
+        for &index in pieces {
+            let piece = &self.pieces[index];
+            let low = piece.bounds.minimum;
+            let high = piece.bounds.maximum;
+            let dx = 0.max(low[0].wrapping_sub(x).max(x.wrapping_sub(high[0])));
+            let dz = 0.max(low[2].wrapping_sub(z).max(z.wrapping_sub(high[2])));
+            let ground = low[1].wrapping_add(piece.ground_level_delta);
+            let dy = y.wrapping_sub(ground);
+            let distance_y = match piece.adjustment {
+                TerrainAdjustment::None => 0,
+                TerrainAdjustment::Bury | TerrainAdjustment::BeardThin => dy,
+                TerrainAdjustment::BeardBox => {
+                    0.max(ground.wrapping_sub(y).max(y.wrapping_sub(high[1])))
+                }
+                TerrainAdjustment::Encapsulate => {
+                    0.max(low[1].wrapping_sub(y).max(y.wrapping_sub(high[1])))
+                }
+            };
+            value += match piece.adjustment {
+                TerrainAdjustment::None => 0.,
+                TerrainAdjustment::Bury => bury(dx as f32, distance_y as f32 / 2., dz as f32),
+                TerrainAdjustment::BeardThin | TerrainAdjustment::BeardBox => {
+                    beard(kernel, dx, distance_y, dz, dy) * 0.8
+                }
+                TerrainAdjustment::Encapsulate => {
+                    bury(dx as f32 / 2., distance_y as f32 / 2., dz as f32 / 2.) * 0.8
+                }
+            };
+        }
+        for &index in junctions {
+            let junction = &self.junctions[index];
+            let dx = x.wrapping_sub(junction.source_x);
+            let dy = y.wrapping_sub(junction.source_ground_y);
+            let dz = z.wrapping_sub(junction.source_z);
+            value += beard(kernel, dx, dy, dz, dy) * 0.4;
+        }
+        value
+    }
     fn sample_unchecked(&self, [x, y, z]: [i32; 3]) -> f32 {
         let mut value = 0.;
         // The kernel is a process-wide constant; resolving it once keeps the
@@ -234,6 +307,41 @@ impl Beardifier {
     }
 }
 impl DensitySampler for Beardifier {
+    /// 0 exactly where the heights fall outside the box the structures affect, as
+    /// sampling gives there; inside it, each term's greatest reach: a bury is
+    /// 0..1, a beard's factor at most 1/sqrt(2) by the kernel at most 1, weighted
+    /// 0.8 (a piece) or 0.4 (a junction), an encapsulation 0..0.8. Terrain kernels
+    /// of mods bound nothing.
+    fn layer_bounds(&self, _: &SamplerContext, volume: DensityVolume, y: [i32; 2]) -> Option<(f64, f64)> {
+        let (minimum, maximum) = (volume.minimum(), volume.maximum());
+        let low = [minimum[0], y[0], minimum[2]];
+        let high = [maximum[0], y[1], maximum[2]];
+        let Some(bounds) = self.affected else {
+            return Some((0.0, 0.0));
+        };
+        if !bounds.intersects(low, high) {
+            return Some((0.0, 0.0));
+        }
+        if !self.kernel_pieces.is_empty() || !self.kernel_junctions.is_empty() {
+            return None;
+        }
+        // A little past 1/sqrt(2) for the fast inverse square root's error.
+        const BEARD: f64 = 0.75;
+        let (mut down, mut up) = (0.0f64, 0.0f64);
+        for piece in &self.pieces {
+            match piece.adjustment {
+                TerrainAdjustment::None => {}
+                TerrainAdjustment::Bury => up += 1.0,
+                TerrainAdjustment::BeardThin | TerrainAdjustment::BeardBox => {
+                    down += BEARD * 0.8;
+                    up += BEARD * 0.8;
+                }
+                TerrainAdjustment::Encapsulate => up += 0.8,
+            }
+        }
+        let junctions = self.junctions.len() as f64 * BEARD * 0.4;
+        Some((-down - junctions, up + junctions))
+    }
     fn sample_value(&self, _: &mut SamplerContext, position: [i32; 3]) -> Result<f32, SampleError> {
         Ok(
             if self
@@ -278,17 +386,32 @@ impl DensitySampler for Beardifier {
                     .div_euclid(steps[i]),
             )
         });
+        // Without mods' kernels, each column sums only the pieces and junctions
+        // that reach it: the others give exactly 0 at every height there, which
+        // adds nothing to the sum, so each value is `sample_unchecked`'s.
+        let by_column = self.kernel_pieces.is_empty() && self.kernel_junctions.is_empty();
+        let (mut pieces, mut junctions) = (Vec::new(), Vec::new());
         for z in low[2]..=high[2] {
             for x in low[0]..=high[0] {
+                let column_x = minimum[0].wrapping_add(x.wrapping_mul(steps[0]));
+                let column_z = minimum[2].wrapping_add(z.wrapping_mul(steps[2]));
+                if by_column {
+                    self.reaching(column_x, column_z, &mut pieces, &mut junctions);
+                }
                 for y in low[1]..=high[1] {
                     let index = volume
                         .index([x as usize, y as usize, z as usize])
                         .expect("bounded structure density indices");
-                    let local = [x, y, z];
-                    let point = std::array::from_fn(|i| {
-                        minimum[i].wrapping_add(local[i].wrapping_mul(steps[i]))
-                    });
-                    buffer[index] = self.sample_unchecked(point);
+                    let point = [
+                        column_x,
+                        minimum[1].wrapping_add(y.wrapping_mul(steps[1])),
+                        column_z,
+                    ];
+                    buffer[index] = if by_column {
+                        self.sample_reaching(point, &pieces, &junctions)
+                    } else {
+                        self.sample_unchecked(point)
+                    };
                 }
             }
         }

@@ -311,6 +311,10 @@ impl LightScratch {
 /// thread held 66 MB on 15 generation workers.
 static SCRATCH_POOL: std::sync::Mutex<Vec<Box<LightScratch>>> = std::sync::Mutex::new(Vec::new());
 const KEPT_SCRATCH: usize = 4;
+/// Let go of the pooled lighting scratch (a server with nothing to light for a while).
+pub fn release_scratch() {
+    *SCRATCH_POOL.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+}
 
 /// `region[dz][dx]` holds the chunks around the centre (index 1,1).
 /// `sky` is false in dimensions without skylight (the Nether).

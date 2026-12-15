@@ -96,7 +96,40 @@ pub struct SamplerContext {
     sparse: bool,
     /// Planes of y-fixed slices already sampled (`with_planes`).
     planes: Option<std::collections::HashMap<slice::PlaneKey, Vec<f32>>>,
+    /// While a chunk's fill keeps them (`keep_corners`): each interpolated
+    /// sampler's corners over the chunk, by the sampler, for `layer_bounds` and
+    /// for the fill of part of the chunk to read rather than sample again.
+    corners: Option<Vec<(usize, DensityVolume, Vec<f32>)>>,
+    /// The worker's interpolated corners on its chunks' edges, kept from chunk to
+    /// chunk (`share_edges`), so a neighbour's fill reads them rather than sampling
+    /// them again: a corner's value is its position's alone where no world field
+    /// (old chunks, structures) is bound.
+    edges: Option<EdgeStore>,
+    /// Whether this chunk's interpolated corners may be read from and kept in `edges`.
+    sharing: bool,
 }
+/// Corner columns by sampler, x, z and the column's first y and length.
+#[derive(Debug, Default)]
+struct EdgeStore {
+    columns: std::collections::HashMap<(usize, i32, i32, i32, usize), (u64, Box<[f32]>)>,
+    serial: u64,
+    /// Chunks of the current window, and how many read a kept edge.
+    window: u32,
+    used: u32,
+    /// The serial of the last chunk counted in `used`.
+    counted: u64,
+    /// Chunks left to go without keeping edges: with workers side by side a
+    /// chunk's neighbours are mostly another worker's, and keeping edges nobody
+    /// reads only costs memory traffic.
+    paused: u32,
+}
+/// Chunks a worker judges its edges' use over, the least share of them that must
+/// read one for it to keep on, and how long it stops keeping them otherwise.
+const EDGE_WINDOW: u32 = 64;
+const EDGE_MIN_USED: u32 = EDGE_WINDOW / 2;
+const EDGE_PAUSE: u32 = 512;
+/// Chunks whose edges a worker keeps: a row of a square of chunks, with room.
+const EDGE_CHUNKS: u64 = 256;
 impl SamplerContext {
     fn with_buffer<T>(
         &mut self,
@@ -115,6 +148,8 @@ impl SamplerContext {
     pub fn reset(&mut self) {
         self.caches = self.caches.as_ref().map(|_| Vec::new());
         self.fields = WorldFields::default();
+        self.corners = None;
+        self.sharing = false;
         if let Some(planes) = &mut self.planes {
             planes.clear();
         }
@@ -122,6 +157,228 @@ impl SamplerContext {
     /// Release retained storage between worlds or after unusually large work.
     pub fn clear_scratch(&mut self) {
         self.scratch.clear();
+        self.edges = None;
+    }
+    /// Keep interpolated samplers' corners from now (`DensitySampler::prepare`),
+    /// or stop and forget them.
+    pub fn keep_corners(&mut self, keep: bool) {
+        self.corners = keep.then(Vec::new);
+    }
+    /// The kept corners of sampler `key` over `coarse`, copied into `out`, where
+    /// some kept corners hold them (`DensityVolume::y_slab_in`).
+    fn kept_corners(&self, key: usize, coarse: DensityVolume, out: &mut [f32]) -> bool {
+        let Some(corners) = &self.corners else {
+            return false;
+        };
+        let Some((kept, values)) = corners
+            .iter()
+            .find(|(k, _, _)| *k == key)
+            .map(|(_, kept, values)| (kept, values))
+        else {
+            return false;
+        };
+        // `coarse` is a box of the kept grid's corners: its offset along each axis.
+        if coarse.steps() != kept.steps() {
+            return false;
+        }
+        let mut offset = [0usize; 3];
+        for axis in 0..3 {
+            let d = i64::from(coarse.minimum()[axis]) - i64::from(kept.minimum()[axis]);
+            let step = i64::from(kept.steps()[axis]);
+            if d < 0 || d % step != 0 {
+                return false;
+            }
+            offset[axis] = (d / step) as usize;
+            if offset[axis] + coarse.sizes()[axis] > kept.sizes()[axis] {
+                return false;
+            }
+        }
+        let [sx, layers, sz] = coarse.sizes();
+        let [kx, kept_layers, _] = kept.sizes();
+        for z in 0..sz {
+            for x in 0..sx {
+                let from = ((offset[0] + x) + (offset[2] + z) * kx) * kept_layers + offset[1];
+                let to = (x + z * sx) * layers;
+                out[to..to + layers].copy_from_slice(&values[from..from + layers]);
+            }
+        }
+        true
+    }
+    /// Keep sampler `key`'s corners over `coarse`, the first it has while corners
+    /// are kept.
+    fn keep_corner_grid(&mut self, key: usize, coarse: DensityVolume, values: &[f32]) {
+        if let Some(corners) = &mut self.corners
+            && !corners.iter().any(|(k, _, _)| *k == key)
+        {
+            corners.push((key, coarse, values.to_vec()));
+        }
+    }
+    /// Share interpolated corners on chunk edges between this worker's chunks
+    /// while `on` (a chunk with no world fields bound), or not for this chunk.
+    pub fn share_edges(&mut self, on: bool) {
+        self.sharing = false;
+        if !on {
+            return;
+        }
+        let edges = self.edges.get_or_insert_with(EdgeStore::default);
+        if edges.paused > 0 {
+            edges.paused -= 1;
+            return;
+        }
+        if edges.window == EDGE_WINDOW {
+            let (used, window) = (edges.used, edges.window);
+            edges.window = 0;
+            edges.used = 0;
+            if used < EDGE_MIN_USED && window > 0 {
+                edges.paused = EDGE_PAUSE;
+                edges.columns = Default::default();
+                return;
+            }
+        }
+        edges.window += 1;
+        self.sharing = true;
+        edges.serial += 1;
+        if edges.columns.len() as u64 > EDGE_CHUNKS * 64 {
+            let keep = edges.serial.saturating_sub(EDGE_CHUNKS);
+            edges.columns.retain(|_, (serial, _)| *serial >= keep);
+        }
+    }
+    /// Fill `samples` over `coarse` for sampler `key`: its edge columns kept by
+    /// neighbours are copied, the rest sampled by `sample` over the box of
+    /// columns they leave. False, with nothing done, where no edge is kept.
+    fn fill_from_edges(
+        &mut self,
+        key: usize,
+        coarse: DensityVolume,
+        samples: &mut [f32],
+        sample: &dyn Fn(&mut Self, &mut [f32], DensityVolume) -> Result<(), SampleError>,
+    ) -> Result<bool, SampleError> {
+        let [sx, sy, sz] = coarse.sizes();
+        if !self.sharing || sx < 3 || sz < 3 {
+            return Ok(false);
+        }
+        let Some(edges) = &self.edges else {
+            return Ok(false);
+        };
+        let [mx, my, mz] = coarse.minimum();
+        let [step_x, _, step_z] = coarse.steps();
+        let id = |x: usize, z: usize| {
+            (
+                key,
+                mx.wrapping_add((x as i32).wrapping_mul(step_x)),
+                mz.wrapping_add((z as i32).wrapping_mul(step_z)),
+                my,
+                sy,
+            )
+        };
+        let has = |(x, z): (usize, usize)| edges.columns.contains_key(&id(x, z));
+        let west = (0..sz).map(|z| (0, z)).all(has);
+        let east = (0..sz).map(|z| (sx - 1, z)).all(has);
+        let north = (0..sx).map(|x| (x, 0)).all(has);
+        let south = (0..sx).map(|x| (x, sz - 1)).all(has);
+        if !(west || east || north || south) {
+            return Ok(false);
+        }
+        if let Some(edges) = &mut self.edges
+            && edges.counted != edges.serial
+        {
+            edges.counted = edges.serial;
+            edges.used += 1;
+        }
+        let Some(edges) = &self.edges else {
+            return Ok(false);
+        };
+        let x0 = usize::from(west);
+        let x1 = sx - usize::from(east);
+        let z0 = usize::from(north);
+        let z1 = sz - usize::from(south);
+        for z in 0..sz {
+            for x in 0..sx {
+                if (x0..x1).contains(&x) && (z0..z1).contains(&z) {
+                    continue;
+                }
+                let start = (x + z * sx) * sy;
+                samples[start..start + sy].copy_from_slice(&edges.columns[&id(x, z)].1);
+            }
+        }
+        let inner = DensityVolume::new(
+            [(x1 - x0) as i32, sy as i32, (z1 - z0) as i32],
+            [
+                mx.wrapping_add((x0 as i32).wrapping_mul(step_x)),
+                my,
+                mz.wrapping_add((z0 as i32).wrapping_mul(step_z)),
+            ],
+            coarse.steps(),
+        )?;
+        self.with_buffer(inner.size(), |context, part| {
+            sample(context, part, inner)?;
+            let width = x1 - x0;
+            for z in z0..z1 {
+                for x in x0..x1 {
+                    let from = ((x - x0) + (z - z0) * width) * sy;
+                    let to = (x + z * sx) * sy;
+                    samples[to..to + sy].copy_from_slice(&part[from..from + sy]);
+                }
+            }
+            let _ = context;
+            Ok(())
+        })?;
+        Ok(true)
+    }
+    /// Keep sampler `key`'s edge columns of `coarse` for the worker's next chunks.
+    fn keep_edges(&mut self, key: usize, coarse: DensityVolume, samples: &[f32]) {
+        let [sx, sy, sz] = coarse.sizes();
+        if !self.sharing || sx < 3 || sz < 3 {
+            return;
+        }
+        let Some(edges) = &mut self.edges else {
+            return;
+        };
+        let [mx, my, mz] = coarse.minimum();
+        let [step_x, _, step_z] = coarse.steps();
+        let serial = edges.serial;
+        for z in 0..sz {
+            for x in 0..sx {
+                if x != 0 && x != sx - 1 && z != 0 && z != sz - 1 {
+                    continue;
+                }
+                let start = (x + z * sx) * sy;
+                edges.columns.insert(
+                    (
+                        key,
+                        mx.wrapping_add((x as i32).wrapping_mul(step_x)),
+                        mz.wrapping_add((z as i32).wrapping_mul(step_z)),
+                        my,
+                        sy,
+                    ),
+                    (serial, samples[start..start + sy].into()),
+                );
+            }
+        }
+    }
+    /// Whether every kept corner grid's cells tile boxes of `cell` blocks starting
+    /// at `origin`: each grid's step divides `cell` and a grid corner lies at
+    /// `origin`. A fill of such a box then starts at its cells' first corners, as
+    /// the whole volume's does. True where no corners are kept.
+    pub fn corner_grids_tile(&self, origin: [i32; 3], cell: [i32; 3]) -> bool {
+        self.corners.iter().flatten().all(|(_, grid, _)| {
+            (0..3).all(|axis| {
+                let step = grid.steps()[axis];
+                step > 0
+                    && cell[axis] % step == 0
+                    && (i64::from(origin[axis]) - i64::from(grid.minimum()[axis]))
+                        .rem_euclid(i64::from(step))
+                        == 0
+            })
+        })
+    }
+    /// The kept corners of sampler `key`.
+    fn corner_grid(&self, key: usize) -> Option<(DensityVolume, &[f32])> {
+        self.corners
+            .as_ref()?
+            .iter()
+            .find(|(k, _, _)| *k == key)
+            .map(|(_, kept, values)| (*kept, values.as_slice()))
     }
 }
 
@@ -146,6 +403,39 @@ pub trait DensitySampler: std::fmt::Debug + Send + Sync {
             Ok(())
         })
     }
+
+    /// Work out and keep (`SamplerContext::keep_corners`) the corners every
+    /// interpolated sampler under this one samples for `volume`, ahead of a fill
+    /// of part of it. Samplers that interpolate nothing have nothing to do.
+    fn prepare(&self, _context: &mut SamplerContext, _volume: DensityVolume) -> Result<(), SampleError> {
+        Ok(())
+    }
+    /// Bounds on what a fill of `volume` gives at its blocks from height `y[0]` to
+    /// `y[1]`, from the corners kept for it (`prepare`), or `None` where they
+    /// don't bound it. A caller proves with a margin: the bounds are interval
+    /// arithmetic in `f64` over `f32` values.
+    fn layer_bounds(&self, _context: &SamplerContext, _volume: DensityVolume, _y: [i32; 2]) -> Option<(f64, f64)> {
+        None
+    }
+
+    /// Whether every value is a function of the y coordinate alone, the same at
+    /// every x and z, with nothing cached or read from the context: a choice on
+    /// it may then be decided once per layer of a volume.
+    fn depends_only_on_y(&self) -> bool {
+        false
+    }
+}
+/// Layers `first..=last` of `volume`, rounded down to start where the whole volume does or at
+/// a y that is a multiple of 48, where an interpolated cell of every height vanilla allows (4,
+/// 8, 12 and 16 blocks) starts. An interpolated fill sums its way up each cell from the cell's
+/// bottom, so a slab that starts there gives each of its points what the whole volume gives;
+/// every other sampler is a function of the point. Returns the first layer and the count.
+pub(crate) fn y_slab(volume: DensityVolume, first: usize, last: usize) -> (usize, usize) {
+    let mut start = first;
+    while start > 0 && volume.block(Axis::Y, start).unwrap().rem_euclid(48) != 0 {
+        start -= 1;
+    }
+    (start, last + 1 - start)
 }
 fn check_buffer(buffer: &[f32], volume: DensityVolume) -> Result<(), SampleError> {
     if buffer.len() < volume.size() {
@@ -196,6 +486,10 @@ impl DensitySampler for ConstantSampler {
         check_buffer(buffer, volume)?;
         buffer.fill(self.0);
         Ok(())
+    }
+    fn layer_bounds(&self, _: &SamplerContext, _: DensityVolume, _: [i32; 2]) -> Option<(f64, f64)> {
+        let value = f64::from(self.0);
+        (!value.is_nan()).then_some((value, value))
     }
 }
 
@@ -266,6 +560,9 @@ impl GradientSampler {
 impl DensitySampler for GradientSampler {
     fn sample_value(&self, _: &mut SamplerContext, position: [i32; 3]) -> Result<f32, SampleError> {
         self.compute(position[self.axis as usize])
+    }
+    fn depends_only_on_y(&self) -> bool {
+        self.axis == Axis::Y
     }
     fn sample_volume(
         &self,

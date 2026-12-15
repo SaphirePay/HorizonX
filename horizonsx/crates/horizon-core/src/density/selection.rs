@@ -13,7 +13,54 @@ impl RangeChoiceSampler {
         value >= self.min_inclusive && value < self.max_exclusive
     }
 }
+impl RangeChoiceSampler {
+    /// `sample_volume` where the input depends on y alone: the choice is the same
+    /// in every column, decided once per layer (the first column's input), and
+    /// each side filled over its layers. Apart from the hot path's code.
+    #[inline(never)]
+    fn sample_volume_by_layer(
+        &self,
+        context: &mut SamplerContext,
+        buffer: &mut [f32],
+        volume: DensityVolume,
+    ) -> Result<(), SampleError> {
+        // One column of the input holds every column's values.
+        let column = DensityVolume::new(
+            [1, volume.sizes()[1] as i32, 1],
+            volume.minimum(),
+            volume.steps(),
+        )?;
+        context.with_buffer(column.size(), |context, input| {
+            self.input.sample_volume(context, input, column)?;
+            let input = &*input;
+            fill_layers(context, &*self.when_in_range, volume, buffer, |layer| {
+                self.contains(input[layer])
+            })?;
+            fill_layers(context, &*self.when_out_of_range, volume, buffer, |layer| {
+                !self.contains(input[layer])
+            })
+        })
+    }
+}
 impl DensitySampler for RangeChoiceSampler {
+    fn prepare(&self, context: &mut SamplerContext, volume: DensityVolume) -> Result<(), SampleError> {
+        self.input.prepare(context, volume)?;
+        self.when_in_range.prepare(context, volume)?;
+        self.when_out_of_range.prepare(context, volume)
+    }
+    fn layer_bounds(&self, context: &SamplerContext, volume: DensityVolume, y: [i32; 2]) -> Option<(f64, f64)> {
+        let (low, high) = self.input.layer_bounds(context, volume, y)?;
+        let (min, max) = (f64::from(self.min_inclusive), f64::from(self.max_exclusive));
+        if low >= min && high < max {
+            return self.when_in_range.layer_bounds(context, volume, y);
+        }
+        if high < min || low >= max {
+            return self.when_out_of_range.layer_bounds(context, volume, y);
+        }
+        let (a, b) = self.when_in_range.layer_bounds(context, volume, y)?;
+        let (c, d) = self.when_out_of_range.layer_bounds(context, volume, y)?;
+        Some((a.min(c), b.max(d)))
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,
@@ -32,6 +79,26 @@ impl DensitySampler for RangeChoiceSampler {
         volume: DensityVolume,
     ) -> Result<(), SampleError> {
         check_exact_buffer(buffer, volume)?;
+        if volume.sizes()[1] > 1
+            && volume.sizes()[0] * volume.sizes()[2] >= 64
+            && self.input.depends_only_on_y()
+        {
+            return self.sample_volume_by_layer(context, buffer, volume);
+        }
+        if volume.sizes()[1] > 1 {
+            // Each side is filled only over the layers holding the points that
+            // take it (`fill_where`): the same values, with none worked out
+            // to be thrown away.
+            return context.with_buffer(volume.size(), |context, input| {
+                self.input.sample_volume(context, input, volume)?;
+                fill_where(context, &*self.when_in_range, volume, buffer, |i| {
+                    self.contains(input[i])
+                })?;
+                fill_where(context, &*self.when_out_of_range, volume, buffer, |i| {
+                    !self.contains(input[i])
+                })
+            });
+        }
         // Vanilla evaluates the in-range branch before the selector in bulk.
         self.when_in_range.sample_volume(context, buffer, volume)?;
         context.with_buffer(volume.size(), |context, input| {
@@ -136,6 +203,38 @@ impl DensitySampler for LerpSampler {
     ) -> Result<(), SampleError> {
         check_exact_buffer(buffer, volume)?;
         self.alpha.sample_volume(context, buffer, volume)?;
+        if volume.sizes()[1] > 1 {
+            // `interpolate` reads only the first value where alpha is 0 and
+            // only the second where it's 1: each side is filled only where
+            // it's read (`fill_where`).
+            let alpha: &[f32] = buffer;
+            let mut values = [Vec::new(), Vec::new()];
+            for (side, (value, unread)) in [(&self.first, 1.0f32), (&self.second, 0.0)]
+                .into_iter()
+                .enumerate()
+            {
+                values[side] = match value {
+                    DensityValue::Constant(_) => Vec::new(),
+                    DensityValue::Sampler(sampler) => {
+                        let mut out = vec![0.0; volume.size()];
+                        fill_where(context, &**sampler, volume, &mut out, |i| alpha[i] != unread)?;
+                        out
+                    }
+                };
+            }
+            let get = |side: usize, value: &DensityValue, i: usize| match value {
+                DensityValue::Constant(c) => *c,
+                DensityValue::Sampler(_) => values[side][i],
+            };
+            for (index, alpha) in buffer.iter_mut().enumerate() {
+                *alpha = interpolate(
+                    *alpha,
+                    get(0, &self.first, index),
+                    get(1, &self.second, index),
+                );
+            }
+            return Ok(());
+        }
         self.first.with_volume(context, volume, |context, first| {
             self.second.with_volume(context, volume, |_, second| {
                 for (index, alpha) in buffer.iter_mut().enumerate() {
@@ -225,4 +324,88 @@ impl DensitySampler for IntervalSelectSampler {
             Ok(())
         })
     }
+}
+
+/// `fill_where` for a choice made per layer, the same in every column: `want(layer)`.
+fn fill_layers(
+    context: &mut SamplerContext,
+    sampler: &dyn DensitySampler,
+    volume: DensityVolume,
+    out: &mut [f32],
+    want: impl Fn(usize) -> bool,
+) -> Result<(), SampleError> {
+    let [sx, sy, sz] = volume.sizes();
+    let Some(first) = (0..sy).find(|&layer| want(layer)) else {
+        return Ok(());
+    };
+    let last = (first..sy).rev().find(|&layer| want(layer)).unwrap();
+    let (start, layers) = y_slab(volume, first, last);
+    let slab = if start == 0 && layers == sy {
+        volume
+    } else {
+        volume.y_layers(start, layers)?
+    };
+    let every = (first..=last).all(|layer| want(layer));
+    context.with_buffer(slab.size(), |context, values| {
+        sampler.sample_volume(context, values, slab)?;
+        for column in 0..sx * sz {
+            let to = &mut out[column * sy..(column + 1) * sy];
+            let from = &values[column * layers..(column + 1) * layers];
+            if every {
+                to[first..=last].copy_from_slice(&from[first - start..=last - start]);
+                continue;
+            }
+            for layer in first..=last {
+                if want(layer) {
+                    to[layer] = from[layer - start];
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Sets `out[i]` to `sampler`'s value at each point `i` of `volume` where `want(i)`, leaving the
+/// others alone. The sampler is sampled over the slab of layers holding those points, rounded
+/// out so an interpolated cell starts where it does (`y_slab`), so each value is what sampling
+/// the whole volume gives; where that slab is the whole volume, over the whole volume.
+fn fill_where(
+    context: &mut SamplerContext,
+    sampler: &dyn DensitySampler,
+    volume: DensityVolume,
+    out: &mut [f32],
+    want: impl Fn(usize) -> bool,
+) -> Result<(), SampleError> {
+    let [sx, sy, sz] = volume.sizes();
+    let columns = sx * sz;
+    let (mut first, mut last) = (usize::MAX, 0);
+    for column in 0..columns {
+        let base = column * sy;
+        if let Some(low) = (0..sy).find(|&layer| want(base + layer)) {
+            first = first.min(low);
+            let high = (low..sy).rev().find(|&layer| want(base + layer)).unwrap();
+            last = last.max(high);
+        }
+    }
+    if first == usize::MAX {
+        return Ok(());
+    }
+    let (start, layers) = y_slab(volume, first, last);
+    let slab = if start == 0 && layers == sy {
+        volume
+    } else {
+        volume.y_layers(start, layers)?
+    };
+    context.with_buffer(slab.size(), |context, values| {
+        sampler.sample_volume(context, values, slab)?;
+        for column in 0..columns {
+            for layer in first..=last {
+                let index = column * sy + layer;
+                if want(index) {
+                    out[index] = values[column * layers + layer - start];
+                }
+            }
+        }
+        Ok(())
+    })
 }

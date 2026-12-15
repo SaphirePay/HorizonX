@@ -70,6 +70,7 @@ pub mod spring;
 pub mod state_provider;
 pub mod structure;
 pub mod tags;
+pub mod gen_section;
 pub mod terrain;
 pub mod tree;
 pub(crate) mod tree_blocks;

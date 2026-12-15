@@ -227,6 +227,46 @@ pub struct UnarySampler {
     pub operation: UnaryOp,
 }
 impl DensitySampler for UnarySampler {
+    fn prepare(&self, context: &mut SamplerContext, volume: DensityVolume) -> Result<(), SampleError> {
+        self.input.prepare(context, volume)
+    }
+    fn layer_bounds(&self, context: &SamplerContext, volume: DensityVolume, y: [i32; 2]) -> Option<(f64, f64)> {
+        let (low, high) = self.input.layer_bounds(context, volume, y)?;
+        let monotone = |f: &dyn Fn(f64) -> f64| {
+            let (a, b) = (f(low), f(high));
+            Some((a.min(b), a.max(b)))
+        };
+        match self.operation {
+            UnaryOp::Abs => Some(if low >= 0.0 {
+                (low, high)
+            } else if high <= 0.0 {
+                (-high, -low)
+            } else {
+                (0.0, high.max(-low))
+            }),
+            UnaryOp::Negate => Some((-high, -low)),
+            // `x / 2 - x^3 / 24` of the input clamped to -1..1: increasing there.
+            UnaryOp::Squeeze => monotone(&|v| {
+                let v = v.clamp(-1.0, 1.0);
+                v / 2.0 - v * v * v / 24.0
+            }),
+            UnaryOp::Add(c) => monotone(&|v| v + f64::from(c)),
+            UnaryOp::SubtractFrom(c) => monotone(&|v| f64::from(c) - v),
+            UnaryOp::Multiply(c) => monotone(&|v| v * f64::from(c)),
+            UnaryOp::Minimum(c) => monotone(&|v| v.min(f64::from(c))),
+            UnaryOp::Maximum(c) => monotone(&|v| v.max(f64::from(c))),
+            UnaryOp::Clamp { min, max } => monotone(&|v| v.clamp(f64::from(min), f64::from(max))),
+            UnaryOp::Cube => monotone(&|v| v * v * v),
+            UnaryOp::Square => Some(if low >= 0.0 {
+                (low * low, high * high)
+            } else if high <= 0.0 {
+                (high * high, low * low)
+            } else {
+                (0.0, (low * low).max(high * high))
+            }),
+            _ => None,
+        }
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,
@@ -308,6 +348,28 @@ pub struct BinarySampler {
     pub operation: BinaryOp,
 }
 impl DensitySampler for BinarySampler {
+    fn prepare(&self, context: &mut SamplerContext, volume: DensityVolume) -> Result<(), SampleError> {
+        self.left.prepare(context, volume)?;
+        self.right.prepare(context, volume)
+    }
+    fn layer_bounds(&self, context: &SamplerContext, volume: DensityVolume, y: [i32; 2]) -> Option<(f64, f64)> {
+        let (a, b) = self.left.layer_bounds(context, volume, y)?;
+        let (c, d) = self.right.layer_bounds(context, volume, y)?;
+        match self.operation {
+            BinaryOp::Add => Some((a + c, b + d)),
+            BinaryOp::Subtract => Some((a - d, b - c)),
+            BinaryOp::Multiply => {
+                let products = [a * c, a * d, b * c, b * d];
+                Some((
+                    products.iter().copied().fold(f64::INFINITY, f64::min),
+                    products.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                ))
+            }
+            BinaryOp::Minimum { .. } => Some((a.min(c), b.min(d))),
+            BinaryOp::Maximum { .. } => Some((a.max(c), b.max(d))),
+            BinaryOp::Divide => None,
+        }
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,

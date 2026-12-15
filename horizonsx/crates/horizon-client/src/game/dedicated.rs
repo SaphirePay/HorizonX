@@ -1168,6 +1168,17 @@ impl Game<'_> {
     /// nobody is online a dedicated server keeps none (vanilla has no spawn
     /// ticket), an integrated one the spawn chunk's.
     pub(super) fn update_dedicated_streaming(&mut self) {
+        // Nobody on and no pregeneration for 10 s: the generator's caches go, as the chunks have.
+        static IDLE_TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let busy = self.lan.as_ref().is_some_and(|h| !h.hub.guests.is_empty()) || self.pregen_runs_here();
+        if busy {
+            IDLE_TICKS.store(0, std::sync::atomic::Ordering::Relaxed);
+        } else if IDLE_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 200
+            && let Some(terrain) = self.end.locator()
+        {
+            terrain.trim_caches();
+            horizon_client_render::light::release_scratch();
+        }
         let rule = self.ui.rules.bool("spectators_generate_chunks");
         let guest = self.lan.as_ref().and_then(|h| {
             h.hub

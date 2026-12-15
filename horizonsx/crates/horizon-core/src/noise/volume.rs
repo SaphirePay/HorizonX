@@ -61,6 +61,40 @@ impl DensityVolume {
     pub fn size(self) -> usize {
         self.size
     }
+    /// `count` of this volume's layers from layer `start`: the same columns and steps.
+    pub fn y_layers(self, start: usize, count: usize) -> Result<Self, DensityError> {
+        if count == 0 || start + count > self.sizes[1] {
+            return Err(DensityError::NonpositiveDimensions);
+        }
+        Self::new(
+            [self.sizes[0] as i32, count as i32, self.sizes[2] as i32],
+            [
+                self.minimum[0],
+                self.coordinate(1, start),
+                self.minimum[2],
+            ],
+            self.steps,
+        )
+    }
+    /// The layer of this volume that `slab` starts at, where `slab` is some of this volume's
+    /// layers (`y_layers`): the same columns and steps.
+    pub fn y_slab_in(self, slab: Self) -> Option<usize> {
+        if slab.steps != self.steps
+            || slab.sizes[0] != self.sizes[0]
+            || slab.sizes[2] != self.sizes[2]
+            || slab.minimum[0] != self.minimum[0]
+            || slab.minimum[2] != self.minimum[2]
+        {
+            return None;
+        }
+        let offset = i64::from(slab.minimum[1]) - i64::from(self.minimum[1]);
+        let step = i64::from(self.steps[1]);
+        if offset < 0 || offset % step != 0 {
+            return None;
+        }
+        let start = (offset / step) as usize;
+        (start + slab.sizes[1] <= self.sizes[1]).then_some(start)
+    }
     pub fn maximum(self) -> [i32; 3] {
         std::array::from_fn(|axis| self.coordinate(axis, self.sizes[axis]).wrapping_sub(1))
     }

@@ -126,6 +126,10 @@ fn add_default_block_entities(kinds: &[Option<&str>], out: &mut Chunk, raw: &mut
 }
 
 impl VanillaTerrain {
+    /// The generator's caches that only speed it up, let go of (`OverworldGenerator::trim_caches`).
+    pub fn trim_caches(&self) {
+        self.generator.trim_caches();
+    }
     fn client_surface(&self, surface: SurfaceSample) -> crate::lod::Surface {
         crate::lod::Surface {
             height: surface.height,

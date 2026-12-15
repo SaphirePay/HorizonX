@@ -267,6 +267,9 @@ impl OreFeature {
         let tested_len = (size_xz as usize) * (size_y as usize) * (size_xz as usize);
         let mut tested = vec![0u64; tested_len.div_ceil(64)];
         let mut placed = 0;
+        // Each axis's squared offset, divided once per sphere: the same values the
+        // per-block test works out, as its terms depend on one coordinate each.
+        let (mut y_terms, mut z_terms) = (Vec::new(), Vec::new());
         for [xx, yy, zz, r] in data {
             if r < 0.0 {
                 continue;
@@ -277,23 +280,42 @@ impl OreFeature {
             let x_max = ((xx + r).floor() as i32).max(x_min);
             let y_max = ((yy + r).floor() as i32).max(y_min);
             let z_max = ((zz + r).floor() as i32).max(z_min);
+            let square = |v: i64, c: f64| {
+                let d = (f64::from(v as i32) + 0.5 - c) / r;
+                d * d
+            };
+            y_terms.clear();
+            y_terms.extend((i64::from(y_min)..=i64::from(y_max)).map(|y| square(y, yy)));
+            z_terms.clear();
+            z_terms.extend((i64::from(z_min)..=i64::from(z_max)).map(|z| square(z, zz)));
             for x in x_min..=x_max {
                 let xd = (f64::from(x) + 0.5 - xx) / r;
-                if xd * xd >= 1.0 {
+                let xd2 = xd * xd;
+                if xd2 >= 1.0 {
                     continue;
                 }
-                for y in y_min..=y_max {
-                    let yd = (f64::from(y) + 0.5 - yy) / r;
-                    if xd * xd + yd * yd >= 1.0 {
+                for (y, &yd2) in (y_min..).zip(&y_terms) {
+                    let xy = xd2 + yd2;
+                    if xy >= 1.0 {
                         continue;
                     }
-                    for z in z_min..=z_max {
-                        let zd = (f64::from(z) + 0.5 - zz) / r;
-                        if xd * xd + yd * yd + zd * zd >= 1.0
-                            || world
-                                .outside_build_height(y)
-                                .map_err(FeatureExecutionError::Query)?
-                        {
+                    // Asked at the first block of the row inside the sphere, as before.
+                    let mut outside = None;
+                    for (z, &zd2) in (z_min..).zip(&z_terms) {
+                        if xy + zd2 >= 1.0 {
+                            continue;
+                        }
+                        let out = match outside {
+                            Some(out) => out,
+                            None => {
+                                let out = world
+                                    .outside_build_height(y)
+                                    .map_err(FeatureExecutionError::Query)?;
+                                outside = Some(out);
+                                out
+                            }
+                        };
+                        if out {
                             continue;
                         }
                         let index = i64::from(x.wrapping_sub(x_start))

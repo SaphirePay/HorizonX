@@ -93,6 +93,12 @@ impl ContextBoundSampler {
     }
 }
 impl DensitySampler for ContextBoundSampler {
+    fn prepare(&self, context: &mut SamplerContext, volume: DensityVolume) -> Result<(), SampleError> {
+        self.resolve(context).prepare(context, volume)
+    }
+    fn layer_bounds(&self, context: &SamplerContext, volume: DensityVolume, y: [i32; 2]) -> Option<(f64, f64)> {
+        self.resolve(context).layer_bounds(context, volume, y)
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,

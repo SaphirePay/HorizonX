@@ -25,6 +25,33 @@ impl InterpolatedSampler {
         })
     }
 
+    /// The corners `sample_block_volume` samples for `volume`: their volume, and
+    /// the cells it fills (`counts`) from the first.
+    fn coarse_of(&self, volume: DensityVolume) -> Result<(DensityVolume, [i32; 3]), SampleError> {
+        let minimum = volume.minimum();
+        let maximum = volume.maximum();
+        let first: [i32; 3] = std::array::from_fn(|i| minimum[i].div_euclid(self.cell_size[i]));
+        let counts: [i32; 3] = std::array::from_fn(|i| {
+            maximum[i]
+                .div_euclid(self.cell_size[i])
+                .wrapping_sub(first[i])
+                .wrapping_add(1)
+        });
+        let sizes = std::array::from_fn(|i| {
+            counts[i].wrapping_add(i32::from(maximum[i].rem_euclid(self.cell_size[i]) != 0))
+        });
+        let coarse = DensityVolume::new(
+            sizes,
+            std::array::from_fn(|i| first[i].wrapping_mul(self.cell_size[i])),
+            self.cell_size,
+        )?;
+        Ok((coarse, counts))
+    }
+    /// This sampler, as the key of its kept corners.
+    fn key(&self) -> usize {
+        self as *const Self as usize
+    }
+
     fn sample_block_volume(
         &self,
         context: &mut SamplerContext,
@@ -49,7 +76,12 @@ impl InterpolatedSampler {
             self.cell_size,
         )?;
         context.with_buffer(coarse.size(), |context, samples| {
-            self.input.sample_volume(context, samples, coarse)?;
+            // Corners kept for the chunk (`prepare`) hold every corner of a part
+            // of it: the same values, not sampled again.
+            if !context.kept_corners(self.key(), coarse, samples) {
+                self.input.sample_volume(context, samples, coarse)?;
+                context.keep_corner_grid(self.key(), coarse, samples);
+            }
             for z in 0..counts[2] {
                 for x in 0..counts[0] {
                     for y in 0..counts[1] {
@@ -132,6 +164,80 @@ fn lerp(alpha: f32, first: f32, second: f32) -> f32 {
     first + alpha * (second - first)
 }
 impl DensitySampler for InterpolatedSampler {
+    fn prepare(&self, context: &mut SamplerContext, volume: DensityVolume) -> Result<(), SampleError> {
+        if volume.steps() != [1; 3]
+            || context.sparse
+            || context.corners.is_none()
+            || context.corner_grid(self.key()).is_some()
+        {
+            return Ok(());
+        }
+        let (coarse, _) = self.coarse_of(volume)?;
+        context.with_buffer(coarse.size(), |context, samples| {
+            let input = &self.input;
+            let sample = |context: &mut SamplerContext, out: &mut [f32], part: DensityVolume| {
+                input.sample_volume(context, out, part)
+            };
+            if !context.fill_from_edges(self.key(), coarse, samples, &sample)? {
+                self.input.sample_volume(context, samples, coarse)?;
+            }
+            context.keep_edges(self.key(), coarse, samples);
+            context.keep_corner_grid(self.key(), coarse, samples);
+            Ok(())
+        })
+    }
+    /// The least and greatest kept corner of the cells holding the heights: an
+    /// interpolated value lies between its cell's corners.
+    fn layer_bounds(&self, context: &SamplerContext, volume: DensityVolume, y: [i32; 2]) -> Option<(f64, f64)> {
+        let (grid, values) = context.corner_grid(self.key())?;
+        if volume.steps() != [1; 3] {
+            return None;
+        }
+        // The volume's corner columns: the kept grid's, or a box of them (a tile).
+        let coarse = self.coarse_of(volume).ok()?.0;
+        if coarse.steps() != grid.steps() {
+            return None;
+        }
+        let offset: [usize; 2] = [0, 2].map(|axis| {
+            let d = i64::from(coarse.minimum()[axis]) - i64::from(grid.minimum()[axis]);
+            let step = i64::from(grid.steps()[axis]);
+            if d >= 0 && d % step == 0 { (d / step) as usize } else { usize::MAX }
+        });
+        if offset.contains(&usize::MAX)
+            || offset[0] + coarse.sizes()[0] > grid.sizes()[0]
+            || offset[1] + coarse.sizes()[2] > grid.sizes()[2]
+        {
+            return None;
+        }
+        let step = self.cell_size[1];
+        let base = grid.minimum()[1];
+        let layers = grid.sizes()[1] as i32;
+        let low = (y[0].div_euclid(step).wrapping_mul(step).wrapping_sub(base) / step).clamp(0, layers - 1);
+        let high = (y[1]
+            .wrapping_add(step - 1)
+            .div_euclid(step)
+            .wrapping_mul(step)
+            .wrapping_sub(base)
+            / step)
+            .clamp(0, layers - 1);
+        let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
+        let [gx, _, _] = grid.sizes();
+        let columns = (0..coarse.sizes()[2]).flat_map(|z| {
+            (0..coarse.sizes()[0]).map(move |x| (offset[0] + x) + (offset[1] + z) * gx)
+        });
+        for column in columns {
+            let column = &values[column * layers as usize..(column + 1) * layers as usize];
+            for &value in &column[low as usize..=high as usize] {
+                let value = f64::from(value);
+                if value.is_nan() {
+                    return None;
+                }
+                min = min.min(value);
+                max = max.max(value);
+            }
+        }
+        Some((min, max))
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,

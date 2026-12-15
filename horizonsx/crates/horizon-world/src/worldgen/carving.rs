@@ -68,6 +68,28 @@ pub fn apply_carving_mask<R: RandomSource, S: MaterialSurfaceQueries, B: Terrain
     inputs: TopMaterialInputs<'_, R, S>,
     aquifer: &mut (impl TerrainAquifer + ?Sized),
     blocks: &CarvingBlocks,
+    filter: impl FnMut([i32; 3]) -> bool,
+) -> Result<(), SurfaceError>
+where
+    R::Positional: Clone,
+{
+    apply_carving_mask_with_plane(chunk, mask, rule, inputs, None, aquifer, blocks, filter)
+}
+/// `apply_carving_mask`, the top materials reading the preliminary surface the
+/// chunk's surface sampled (`build_surface_keeping_plane`) where it covers them.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_carving_mask_with_plane<
+    R: RandomSource,
+    S: MaterialSurfaceQueries,
+    B: TerrainBlockStates,
+>(
+    chunk: &mut TerrainChunk<'_, B>,
+    mask: &CarvingMask,
+    rule: MaterialRule,
+    inputs: TopMaterialInputs<'_, R, S>,
+    known_plane: Option<(DensityVolume, Vec<f32>)>,
+    aquifer: &mut (impl TerrainAquifer + ?Sized),
+    blocks: &CarvingBlocks,
     mut filter: impl FnMut([i32; 3]) -> bool,
 ) -> Result<(), SurfaceError>
 where
@@ -88,12 +110,13 @@ where
     } = inputs;
     let volume =
         DensityVolume::new([1; 3], [0; 3], [1; 3]).map_err(|_| SurfaceError::InvalidVolume)?;
-    let sources = MaterialDensitySources::new(
+    let mut sources = MaterialDensitySources::new(
         surface,
         volume,
         preliminary_surface,
         SamplerContext::default(),
     )?;
+    sources.set_known_plane(known_plane);
     let mut worker =
         MaterialConditions::<R, _>::with_possible_biomes(generation, root, sources, None);
     let rule = worker.add_rule(rule)?;

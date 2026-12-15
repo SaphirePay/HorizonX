@@ -126,6 +126,25 @@ impl<'a, 'r, B: TerrainBlockStates> Column<'a, 'r, B> {
     fn cache_index(&self, y: i32) -> Option<usize> {
         (y >= self.low && y <= self.high).then(|| (y - self.low) as usize)
     }
+    /// `set_block` of `state` at each y from `top` down to `low`, all inside the
+    /// write bounds and none of them air: a state with a fluid goes block by
+    /// block, any other as one run (`replace_solid_run_worldgen`).
+    fn set_run(&mut self, low: i32, top: i32, state: BlockStateId) -> Result<(), SurfaceError> {
+        if self.chunk.block_properties(state).has_fluid() {
+            for y in (low..=top).rev() {
+                self.set_block(y, state)?;
+            }
+            return Ok(());
+        }
+        self.chunk
+            .replace_solid_run_worldgen(self.x, low, top, self.z, state)?;
+        for y in low..=top {
+            if let Some(index) = self.cache_index(y) {
+                self.cache[index] = state;
+            }
+        }
+        Ok(())
+    }
 }
 impl<B: TerrainBlockStates> MaterialColumn for Column<'_, '_, B> {
     type Error = SurfaceError;
@@ -268,6 +287,24 @@ pub fn build_surface<R: RandomSource, S: MaterialSurfaceQueries, B: TerrainBlock
 where
     R::Positional: Clone,
 {
+    build_surface_keeping_plane(chunk, rule, inputs, extensions).map(|_| ())
+}
+/// `build_surface`, giving back the preliminary surface it sampled over the
+/// chunk's columns, if it did, for the carvers' top materials
+/// (`apply_carving_mask_with_plane`).
+pub fn build_surface_keeping_plane<
+    R: RandomSource,
+    S: MaterialSurfaceQueries,
+    B: TerrainBlockStates,
+>(
+    chunk: &mut TerrainChunk<'_, B>,
+    rule: MaterialRule,
+    inputs: SurfaceInputs<'_, R, S>,
+    extensions: &MaterialExtensions<R::Positional>,
+) -> Result<Option<(DensityVolume, Vec<f32>)>, SurfaceError>
+where
+    R::Positional: Clone,
+{
     let min = chunk.min_y();
     let max = min + chunk.height() - 1;
     if inputs.write_min_y < min
@@ -300,9 +337,11 @@ where
         inputs.write_min_y,
         inputs.write_max_y,
     );
-    let (_, mut context) = worker.into_surface().into_parts();
+    let surface = worker.into_surface();
+    let plane = surface.plane_values();
+    let (_, mut context) = surface.into_parts();
     std::mem::swap(&mut context, inputs.density_context);
-    result
+    result.map(|()| plane)
 }
 fn build_columns<R: RandomSource, S: MaterialSurfaceQueries, B: TerrainBlockStates>(
     chunk: &mut TerrainChunk<'_, B>,
@@ -322,6 +361,8 @@ where
     let cz = chunk.position().z.wrapping_shl(4);
     // One block-id buffer, refilled per column and kept across columns.
     let mut cache = Vec::new();
+    // Which blocks of a stone run an ore gate holds at (`gate_mask`).
+    let mut mask = Vec::new();
     for lx in 0..16 {
         for lz in 0..16 {
             let x = cx.wrapping_add(lx);
@@ -392,13 +433,72 @@ where
                         }
                     }
                     above = above.wrapping_add(1);
-                    worker.update_y(above, y.wrapping_sub(bottom).wrapping_add(1), water, y);
                     if y >= write_min_y && y <= write_max_y {
-                        let above = variants.surface && y >= worker.minimum_surface_level()?;
-                        let rule = variants.rule(y, above);
-                        if let Some(state) = worker.try_apply(rule, BlockPos::new(x, y, z))? {
+                        // The preliminary surface is the column's: it reads no
+                        // block context, so it's the same before `update_y`.
+                        let surface = if variants.surface {
+                            Some(worker.minimum_surface_level()?)
+                        } else {
+                            None
+                        };
+                        let is_above = surface.is_some_and(|level| y >= level);
+                        let slot = variants.slot_info(y, is_above);
+                        // A run down the stone stretch in the same variant: its
+                        // rule is ore veins and a block, so each block whose
+                        // vein densities are all at most 0 gets the block (or
+                        // nothing) with no rule walked, and only the others
+                        // are worked out, as they would be one at a time.
+                        let mut low = bottom.max(write_min_y).max(slot.band_low);
+                        if is_above {
+                            low = low.max(surface.unwrap_or(i32::MIN));
+                        }
+                        if let Some(gate) = slot.gate
+                            && low < y
+                            && {
+                                mask.resize((y - low + 1) as usize, false);
+                                worker.gate_mask(&gate.densities, x, z, y, &mut mask)
+                            }
+                        {
+                            for _ in 1..mask.len() {
+                                tick(&mut budget)?;
+                            }
+                            let mut i = 0;
+                            while i < mask.len() {
+                                let at = y - i as i32;
+                                if mask[i] {
+                                    let mut end = i + 1;
+                                    while end < mask.len() && mask[end] {
+                                        end += 1;
+                                    }
+                                    if let Some(state) = gate.then {
+                                        column.set_run(y - end as i32 + 1, at, state)?;
+                                    }
+                                    i = end;
+                                } else {
+                                    worker.update_y(
+                                        above.wrapping_add(i as i32),
+                                        at.wrapping_sub(bottom).wrapping_add(1),
+                                        water,
+                                        at,
+                                    );
+                                    if let Some(state) =
+                                        worker.try_apply(slot.rule, BlockPos::new(x, at, z))?
+                                    {
+                                        column.set_block(at, state)?;
+                                    }
+                                    i += 1;
+                                }
+                            }
+                            above = above.wrapping_add(mask.len() as i32 - 1);
+                            y = low.wrapping_sub(1);
+                            continue;
+                        }
+                        worker.update_y(above, y.wrapping_sub(bottom).wrapping_add(1), water, y);
+                        if let Some(state) = worker.try_apply(slot.rule, BlockPos::new(x, y, z))? {
                             column.set_block(y, state)?;
                         }
+                    } else {
+                        worker.update_y(above, y.wrapping_sub(bottom).wrapping_add(1), water, y);
                     }
                 }
                 y = y.wrapping_sub(1);

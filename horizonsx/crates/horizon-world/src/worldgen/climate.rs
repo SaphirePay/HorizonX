@@ -4,6 +4,7 @@ use horizon_core::noise::DensityVolume;
 use std::sync::Arc;
 mod codec;
 mod index;
+pub(crate) use index::release_memo;
 pub use codec::{decode_parameter, decode_parameter_point};
 pub use index::{ClimateIndex, ClimateSearch, IndexError, Parameter, ParameterPoint};
 

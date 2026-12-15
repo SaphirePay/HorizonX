@@ -32,3 +32,7 @@ path = "examples/probe/main.rs"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# The game's allocator, so the chunk generation bench measures what the game runs.
+horizon-threads = { path = "../horizon-threads" }

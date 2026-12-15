@@ -207,6 +207,8 @@ pub struct ClimateIndex<T> {
     spaces: Vec<[Parameter; 7]>,
     /// Per node: its first child and child count, or its entry and 0 for a leaf.
     links: Vec<(u32, u32)>,
+    /// This index among every one built in the process (a worker's memo's key).
+    id: u64,
 }
 impl<T> ClimateIndex<T> {
     pub fn new(entries: Vec<(ParameterPoint, T)>) -> Result<Self, IndexError> {
@@ -250,10 +252,12 @@ impl<T> ClimateIndex<T> {
                 }
             });
         }
+        static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Ok(Self {
             entries,
             spaces: order.iter().map(|id| nodes[*id].space).collect(),
             links,
+            id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
     pub fn entries(&self) -> &[(ParameterPoint, T)] {
@@ -330,9 +334,124 @@ pub struct ClimateSearch<'a, T> {
     index: &'a ClimateIndex<T>,
     last: Option<usize>,
 }
+/// The depth's place among a target's parameters: the only one that changes up a
+/// column of quarts, the others being the column's (2D noises).
+const DEPTH: usize = 4;
+/// Columns a worker keeps node distances for, and nodes per column (both powers of 2).
+const MEMO_COLUMNS: usize = 32;
+const MEMO_NODES: usize = 256;
+/// A node's distance over a column's parameters but the depth, for the nodes a
+/// search of the column met: a later search in the column adds only the depth's
+/// term. Sums of squares in wrapping i64 arithmetic don't depend on their order,
+/// so each distance is `distance`'s.
+struct ColumnMemo {
+    key: [i64; 6],
+    nodes: [u32; MEMO_NODES],
+    partial: [i64; MEMO_NODES],
+}
+struct Memo {
+    /// The index the memo is for (`ClimateIndex::id`).
+    index: u64,
+    columns: Vec<ColumnMemo>,
+}
+thread_local! {
+    static MEMO: std::cell::RefCell<Option<Memo>> = const { std::cell::RefCell::new(None) };
+}
+/// Let go of this thread's column memo (a worker idle for a while).
+pub(crate) fn release_memo() {
+    MEMO.with_borrow_mut(|memo| *memo = None);
+}
+fn column_key(values: &[i64; 7]) -> [i64; 6] {
+    [values[0], values[1], values[2], values[3], values[5], values[6]]
+}
+impl ColumnMemo {
+    fn distance(&mut self, node: usize, space: &[Parameter; 7], values: &[i64; 7]) -> i64 {
+        let slot = node & (MEMO_NODES - 1);
+        let partial = if self.nodes[slot] == node as u32 {
+            self.partial[slot]
+        } else {
+            let mut sum = 0i64;
+            for axis in [0, 1, 2, 3, 5, 6] {
+                let d = space[axis].distance(values[axis]);
+                sum = sum.wrapping_add(d.wrapping_mul(d));
+            }
+            self.nodes[slot] = node as u32;
+            self.partial[slot] = sum;
+            sum
+        };
+        let d = space[DEPTH].distance(values[DEPTH]);
+        partial.wrapping_add(d.wrapping_mul(d))
+    }
+}
+impl<T> ClimateIndex<T> {
+    /// `search` with each node's distance through the column's memo.
+    fn search_memo(
+        &self,
+        id: usize,
+        values: &[i64; 7],
+        previous: Option<usize>,
+        memo: &mut ColumnMemo,
+    ) -> Result<usize, IndexError> {
+        let (first, count) = self.links[id];
+        if count == 0 {
+            return Ok(id);
+        }
+        let mut best = previous;
+        let mut fitness =
+            previous.map_or(i64::MAX, |id| memo.distance(id, &self.spaces[id], values));
+        for child in first as usize..(first + count) as usize {
+            let lower = memo.distance(child, &self.spaces[child], values);
+            if fitness > lower {
+                let result = self.search_memo(child, values, best, memo)?;
+                let next = if result == child {
+                    lower
+                } else {
+                    memo.distance(result, &self.spaces[result], values)
+                };
+                if fitness > next {
+                    fitness = next;
+                    best = Some(result);
+                }
+            }
+        }
+        best.ok_or(IndexError::NoResult)
+    }
+    /// `search` from the root, through this thread's memo of the target's column.
+    fn search_column(&self, values: &[i64; 7], previous: Option<usize>) -> Result<usize, IndexError> {
+        if self.spaces.len() > u32::MAX as usize {
+            return self.search(0, values, previous);
+        }
+        MEMO.with_borrow_mut(|memo| {
+            let index = self.id;
+            let memo = match memo {
+                Some(memo) if memo.index == index => memo,
+                _ => memo.insert(Memo {
+                    index,
+                    columns: (0..MEMO_COLUMNS)
+                        .map(|_| ColumnMemo {
+                            key: [i64::MIN; 6],
+                            nodes: [u32::MAX; MEMO_NODES],
+                            partial: [0; MEMO_NODES],
+                        })
+                        .collect(),
+                }),
+            };
+            let key = column_key(values);
+            let hash = key.iter().fold(0u64, |h, &v| {
+                (h ^ v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            });
+            let column = &mut memo.columns[(hash >> 58) as usize & (MEMO_COLUMNS - 1)];
+            if column.key != key {
+                column.key = key;
+                column.nodes.fill(u32::MAX);
+            }
+            self.search_memo(0, values, previous, column)
+        })
+    }
+}
 impl<'a, T> ClimateSearch<'a, T> {
     pub fn find(&mut self, target: TargetPoint) -> Result<&'a T, IndexError> {
-        let result = self.index.search(0, &target.parameters(), self.last)?;
+        let result = self.index.search_column(&target.parameters(), self.last)?;
         self.last = Some(result);
         let (entry, 0) = self.index.links[result] else {
             unreachable!("search returns a leaf");

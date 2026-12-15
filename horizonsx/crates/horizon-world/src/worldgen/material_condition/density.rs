@@ -22,6 +22,9 @@ pub struct MaterialDensitySources<S: MaterialSurfaceQueries> {
     sampler: Arc<dyn DensitySampler>,
     context: SamplerContext,
     buffer: Option<Vec<f32>>,
+    /// The preliminary surface over a plane sampled before (`plane_values`), which
+    /// `retarget` reads a column of rather than sampling it again.
+    known_plane: Option<(DensityVolume, Vec<f32>)>,
 }
 struct BoundDensity {
     sampler: Arc<dyn DensitySampler>,
@@ -42,8 +45,14 @@ impl<S: MaterialSurfaceQueries> MaterialDensitySources<S> {
             .map_err(|_| DecodeError::Field("material preliminary plane"))?;
         self.expected = volume;
         self.plane = plane;
-        // The plane is sampled lazily at the new x/z.
+        // The plane is sampled lazily at the new x/z, unless it was before: a
+        // plane's column is the same however wide the plane it's sampled in.
         self.buffer = None;
+        if let Some((known, values)) = &self.known_plane
+            && let Some(index) = known.index_of_block([position[0], 0, position[2]])
+        {
+            self.buffer = Some(vec![values[index]]);
+        }
         let mut sampled = vec![false; self.buffers.len()];
         let mut pending = Vec::new();
         for bound in &self.densities {
@@ -60,6 +69,14 @@ impl<S: MaterialSurfaceQueries> MaterialDensitySources<S> {
             sampler.sample_volume(&mut self.context, out, volume)?;
         }
         Ok(())
+    }
+    /// The preliminary surface sampled over its plane, if it was.
+    pub fn plane_values(&self) -> Option<(DensityVolume, Vec<f32>)> {
+        self.buffer.as_ref().map(|values| (self.plane, values.clone()))
+    }
+    /// A plane sampled before (`plane_values`), for `retarget` to read from.
+    pub fn set_known_plane(&mut self, known: Option<(DensityVolume, Vec<f32>)>) {
+        self.known_plane = known;
     }
     pub fn into_parts(self) -> (S, SamplerContext) {
         (self.surface, self.context)
@@ -88,6 +105,7 @@ impl<S: MaterialSurfaceQueries> MaterialDensitySources<S> {
             sampler,
             context,
             buffer: None,
+            known_plane: None,
         })
     }
 }
@@ -138,6 +156,23 @@ impl<S: MaterialSurfaceQueries> MaterialSurfaceQueries for MaterialDensitySource
             }
         }
         Ok(source.sampler.sample_value(&mut self.context, position)?)
+    }
+    fn density_column(&self, index: usize, x: i32, z: i32) -> Option<(&[f32], i32)> {
+        let buffer = self.densities.get(index)?.buffer?;
+        let volume = self.expected;
+        if volume.steps() != [1; 3] {
+            return None;
+        }
+        let [mx, my, mz] = volume.minimum();
+        let [sx, sy, sz] = volume.sizes();
+        let lx = x.wrapping_sub(mx) as u32 as usize;
+        let lz = z.wrapping_sub(mz) as u32 as usize;
+        if lx >= sx || lz >= sz {
+            return None;
+        }
+        // `block_index`'s layout: y fastest, then x, then z.
+        let start = (lx + lz * sx) * sy;
+        Some((&self.buffers[buffer][start..start + sy], my))
     }
     fn preliminary_surface(&mut self, position: BlockPos) -> Result<f32, MaterialRuleError> {
         let position = [position.x, 0, position.z];
