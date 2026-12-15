@@ -531,6 +531,7 @@ fn each_system_has_its_launcher_folders() {
         home: "/home/r".into(),
         data: "/home/r/.local/share".into(),
         config: "/home/r/.config".into(),
+        local: "/home/r/.local/share".into(),
     };
     let folders = |os, f: &Folders| -> Vec<String> {
         known_folders(os, f)
@@ -558,6 +559,7 @@ fn each_system_has_its_launcher_folders() {
         home: "/Users/r".into(),
         data: "/Users/r/Library/Application Support".into(),
         config: "/Users/r/Library/Application Support".into(),
+        local: "/Users/r/Library/Application Support".into(),
     };
     let got = folders(Os::MacOs, &mac);
     assert_eq!(
@@ -572,6 +574,7 @@ fn each_system_has_its_launcher_folders() {
         home: "C:/Users/r".into(),
         data: "C:/Users/r/AppData/Roaming".into(),
         config: "C:/Users/r/AppData/Roaming".into(),
+        local: "C:/Users/r/AppData/Local".into(),
     };
     let got = folders(Os::Windows, &windows);
     assert_eq!(
@@ -580,4 +583,19 @@ fn each_system_has_its_launcher_folders() {
     );
     assert!(got.contains(&"ATLauncher: C:/Users/r/AppData/Roaming/ATLauncher".into()));
     assert!(got.contains(&"Dawn Client: C:/Users/r/AppData/Roaming/.dawn".into()));
+    assert!(got.contains(
+        &"the Minecraft Launcher from the Microsoft Store: C:/Users/r/AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Roaming/.minecraft".into()
+    ));
+    // %APPDATA% redirected to another drive: the Store launcher's folder still follows %LOCALAPPDATA%.
+    let redirected = Folders {
+        home: "C:/Users/r".into(),
+        data: "D:/Profiles/r/Roaming".into(),
+        config: "D:/Profiles/r/Roaming".into(),
+        local: "C:/Users/r/AppData/Local".into(),
+    };
+    let got = folders(Os::Windows, &redirected);
+    assert!(got.contains(
+        &"the Minecraft Launcher from the Microsoft Store: C:/Users/r/AppData/Local/Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Roaming/.minecraft".into()
+    ));
+    assert_eq!(got[0], "the official launcher: D:/Profiles/r/Roaming/.minecraft");
 }

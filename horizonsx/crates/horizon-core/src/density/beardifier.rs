@@ -311,8 +311,12 @@ impl DensitySampler for Beardifier {
     /// sampling gives there; inside it, each term's greatest reach: a bury is
     /// 0..1, a beard's factor at most 1/sqrt(2) by the kernel at most 1, weighted
     /// 0.8 (a piece) or 0.4 (a junction), an encapsulation 0..0.8. Terrain kernels
-    /// of mods bound nothing.
+    /// of mods bound nothing. Unit-step volumes only: a strided bulk fill floors its first lattice
+    /// point, which can lie outside the box and still be other than 0.
     fn layer_bounds(&self, _: &SamplerContext, volume: DensityVolume, y: [i32; 2]) -> Option<(f64, f64)> {
+        if volume.steps() != [1; 3] {
+            return None;
+        }
         let (minimum, maximum) = (volume.minimum(), volume.maximum());
         let low = [minimum[0], y[0], minimum[2]];
         let high = [maximum[0], y[1], maximum[2]];

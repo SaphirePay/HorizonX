@@ -3,7 +3,8 @@
 //! waits for its public address.
 use crate::app::{Ev, Field, HostApp, Step, View};
 use crate::ui::{self, white, Kind, Tone};
-use gpui::{div, prelude::*, ClickEvent, Context, Div, FontWeight, SharedString};
+use gpui::{div, prelude::*, ClickEvent, Context, Div, FontWeight, PathPromptOptions, SharedString};
+use horizon_launcher::account::{SignIn, SignInState};
 use crate::ui::px;
 use horizon_launcher::host;
 use horizon_launcher::servers::{self, NewServer, World};
@@ -71,6 +72,34 @@ pub struct Setup {
     pub line: Option<String>,
     pub error: Option<String>,
     pub dir: Option<PathBuf>,
+    /// A Microsoft sign-in started from the "Minecraft wasn't found" screen, and where it last was.
+    pub sign_in: Option<SignIn>,
+    pub sign_in_state: Option<SignInState>,
+    /// Which setup this is (each `create` counts one more): a folder picked for an earlier one is
+    /// dropped, so a sign-in and a folder choice can't start two setups.
+    pub attempt: u64,
+}
+
+/// HorizonX's own words for the preparer's "Minecraft 26.3 was not found" (whose advice names the launcher's
+/// menus): the folders looked in, and what the buttons under it do. None for any other error.
+pub(crate) fn minecraft_missing(error: &str) -> Option<String> {
+    let start = error.find("was not found. Horizon looked in:")?;
+    let looked: Vec<&str> = error[start..]
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.starts_with("To fix it"))
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut text = String::from("HorizonX needs the files of Minecraft: Java Edition 26.3 and couldn't find them on this PC.");
+    if !looked.is_empty() {
+        text += "\nLooked in:";
+        for folder in looked {
+            text += &format!("\n  {folder}");
+        }
+    }
+    text += "\nFix it one of these ways:\n  • Sign in with the Microsoft account that owns Minecraft: HorizonX downloads 26.3 from Mojang.\n  • Choose the folder where your launcher keeps Minecraft.\n  • Or play 26.3 once in the Minecraft Launcher, then press Try again.";
+    Some(text)
 }
 
 const SETUP_STEPS: [&str; 6] = [
@@ -564,7 +593,12 @@ impl HostApp {
         ];
         // No public address step without playit.
         let steps = SETUP_STEPS.iter().take(if playit { SETUP_STEPS.len() } else { PUBLIC }).map(|s| (*s, Step::Waiting)).collect();
-        self.setup = Setup { name: name.clone(), steps, ..Setup::default() };
+        // A sign-in still running belongs to the setup being replaced.
+        if let Some(s) = self.setup.sign_in.take() {
+            s.cancel();
+        }
+        let attempt = self.setup.attempt + 1;
+        self.setup = Setup { name: name.clone(), steps, attempt, ..Setup::default() };
         self.view = View::Setup;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -681,16 +715,88 @@ impl HostApp {
             panel = panel.child(ui::mono(12., ink::QUIET).mt(px(10.)).truncate().child(l));
         }
         if let Some(e) = self.setup.error.clone() {
-            panel = panel
-                .child(ui::text(14., FontWeight::MEDIUM, ink::FULL).mt(px(12.)).text_color(ui::color(ui::DANGER)).child(e))
-                .child(
-                    div().flex().gap(px(10.)).mt(px(20.)).child(
-                        ui::button("setup-back", "Back to the wizard", Kind::Secondary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.view = View::Wizard;
+            let missing = minecraft_missing(&e);
+            let mut buttons = div().flex().flex_wrap().gap(px(10.)).mt(px(20.)).child(
+                ui::button("setup-back", "Back to the wizard", Kind::Secondary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(s) = this.setup.sign_in.take() {
+                        s.cancel();
+                    }
+                    this.view = View::Wizard;
+                    cx.notify();
+                })),
+            );
+            panel = panel.child(
+                ui::text(14., FontWeight::MEDIUM, ink::FULL)
+                    .mt(px(12.))
+                    .text_color(ui::color(ui::DANGER))
+                    .child(missing.clone().unwrap_or(e)),
+            );
+            if missing.is_some() {
+                match self.setup.sign_in_state.clone() {
+                    Some(SignInState::Code(code)) => {
+                        let url = code.verification_uri.clone();
+                        panel = panel
+                            .child(ui::text(14., FontWeight::MEDIUM, ink::FULL).mt(px(14.)).child(format!(
+                                "Open {} and enter the code {} to sign in. HorizonX goes on by itself once you have.",
+                                code.verification_uri, code.user_code
+                            )))
+                            .child(div().flex().mt(px(8.)).child(
+                                ui::button("setup-signin-open", "Open the sign-in page", Kind::Primary).on_click(move |_, _, cx| cx.open_url(&url)),
+                            ));
+                    }
+                    Some(SignInState::Starting) | Some(SignInState::Working(_)) => {
+                        panel = panel.child(ui::mono(12., ink::QUIET).mt(px(12.)).child("Signing in with Microsoft…"));
+                    }
+                    Some(SignInState::Done(Err(why))) => {
+                        panel = panel.child(
+                            ui::text(14., FontWeight::MEDIUM, ink::FULL).mt(px(12.)).text_color(ui::color(ui::DANGER)).child(format!("Sign-in didn't finish: {why}")),
+                        );
+                    }
+                    _ => {}
+                }
+                buttons = buttons
+                    .child(ui::button("setup-signin", "Sign in with Microsoft", Kind::Primary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if this.setup.sign_in.is_none() {
+                            this.setup.sign_in = Some(SignIn::start());
+                            this.setup.sign_in_state = Some(SignInState::Starting);
                             cx.notify();
-                        })),
-                    ),
-                );
+                        }
+                    })))
+                    .child(ui::button("setup-choose", "Choose Minecraft folder…", Kind::Secondary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        let attempt = this.setup.attempt;
+                        let picked = cx.prompt_for_paths(PathPromptOptions {
+                            files: false,
+                            directories: true,
+                            multiple: false,
+                            prompt: Some("Use this folder".into()),
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let Ok(Ok(Some(paths))) = picked.await else { return };
+                            let Some(folder) = paths.into_iter().next() else { return };
+                            let _ = this.update(cx, |this, cx| {
+                                // Only for the failed setup it was opened from, with no sign-in on the way.
+                                if this.view != View::Setup || this.setup.attempt != attempt || this.setup.sign_in.is_some() {
+                                    return;
+                                }
+                                // The launcher's "Minecraft folder" setting: what preparing looks in first, now and later.
+                                let mut settings = horizon_launcher::backend::Settings::load();
+                                settings.minecraft_dir = Some(folder);
+                                match settings.save() {
+                                    Ok(()) => this.create(cx),
+                                    Err(e) => {
+                                        this.note = Some((format!("The folder wasn't saved: {e}"), std::time::Instant::now()));
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        })
+                        .detach();
+                    })))
+                    .child(ui::button("setup-retry", "Try again", Kind::Secondary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.create(cx);
+                    })));
+            }
+            panel = panel.child(buttons);
         }
         if let Some(dir) = self.setup.dir.clone() {
             if self.setup.steps.get(START).is_some_and(|s| s.1 == Step::Done) {
@@ -770,3 +876,26 @@ pub fn cap(s: &str) -> String {
 
 #[allow(unused)]
 fn _keep(_: SharedString) {}
+
+#[cfg(test)]
+mod minecraft_missing_tests {
+    use super::minecraft_missing;
+
+    #[test]
+    fn the_preparers_not_found_becomes_horizonxs_own_advice() {
+        // What a PC with no Minecraft folder showed in 0.3.5 (the preparer's text, then the sign-in note).
+        let error = "Minecraft 26.3 was not found. Horizon looked in:\n  C:\\Users\\player\\AppData\\Roaming\\.minecraft (the folder doesn't exist)\nTo fix it:\n  • Play 26.3 once in the official Minecraft launcher, then prepare again.\n  • Or choose the folder (Minecraft folder › Choose… in the launcher, --minecraft on the command line).\n  • Or sign in with the Microsoft account that owns Minecraft: Horizon then downloads 26.3 from Mojang itself.";
+        let text = minecraft_missing(error).expect("recognised");
+        assert!(text.starts_with("HorizonX needs the files of Minecraft: Java Edition 26.3"));
+        assert!(text.contains("Looked in:\n  C:\\Users\\player\\AppData\\Roaming\\.minecraft (the folder doesn't exist)"));
+        assert!(text.contains("Sign in with the Microsoft account"));
+        assert!(text.contains("Choose the folder"));
+        assert!(!text.contains("in the launcher"), "the launcher's menus aren't HorizonX's: {text}");
+    }
+
+    #[test]
+    fn other_errors_are_left_alone() {
+        assert_eq!(minecraft_missing("Preparing Minecraft 26.3 failed (exit code 1): out of disk"), None);
+    }
+}
+

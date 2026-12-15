@@ -42,33 +42,39 @@ fn after_step(step: &'static str, chunk: &mut TerrainChunk<'static, GenBlockStat
 }
 pub struct ProtoChunk {
     pub terrain:"""),
-    ('horizon-world/src/worldgen/generator.rs', """        fill_noise(
+    ('horizon-world/src/worldgen/generator.rs', """        context.share_edges(plain);
+        let filled = fill_noise_proven(
             &mut chunk,
             volume,
             self.router.get(RouterField::FinalDensity).as_ref(),
             context,
             aquifer.as_mut(),
             self.settings.default_block,
-        )
-        .map_err(stage("noise"))?;
+            true,
+        );
+        context.share_edges(false);
+        filled.map_err(stage("noise"))?;
         let generation = self.generation();
 """, """        if STEPS_LEFT_OUT.get() & 1 == 0 {
-            fill_noise(
+            context.share_edges(plain);
+            let filled = fill_noise_proven(
                 &mut chunk,
                 volume,
                 self.router.get(RouterField::FinalDensity).as_ref(),
                 context,
                 aquifer.as_mut(),
                 self.settings.default_block,
-            )
-            .map_err(stage("noise"))?;
+                true,
+            );
+            context.share_edges(false);
+            filled.map_err(stage("noise"))?;
         }
         after_step("noise", &mut chunk);
         let generation = self.generation();
 """),
     ('horizon-world/src/worldgen/generator.rs', """        if !self.identity_end_surface(pos) {
-            build_surface(""", """        if !self.identity_end_surface(pos) && STEPS_LEFT_OUT.get() & 2 == 0 {
-            build_surface("""),
+            surface_plane = build_surface_keeping_plane(""", """        if !self.identity_end_surface(pos) && STEPS_LEFT_OUT.get() & 2 == 0 {
+            surface_plane = build_surface_keeping_plane("""),
     ('horizon-world/src/worldgen/generator.rs', """        worker.timings.surface += lap(&mut clock);
         let carvers = &data.biome_carvers;
 """, """        worker.timings.surface += lap(&mut clock);
@@ -82,14 +88,17 @@ pub struct ProtoChunk {
                 self.router.get(RouterField::Erosion).as_ref(),
             );
             let mut biome_context = SamplerContext::default();
-            apply_carving_mask(""", """        if !mask.is_empty() && STEPS_LEFT_OUT.get() & 4 == 0 {
+            apply_carving_mask_with_plane(""", """        if !mask.is_empty() && STEPS_LEFT_OUT.get() & 4 == 0 {
             let mut resolver = self.source.resolver(
                 &self.climate,
                 self.router.get(RouterField::Erosion).as_ref(),
             );
             let mut biome_context = SamplerContext::default();
-            apply_carving_mask("""),
+            apply_carving_mask_with_plane("""),
     ('horizon-world/src/worldgen/generator.rs', """        worker.timings.carvers += lap(&mut clock);
+        if plain && let Some(kept) = aquifer.take_surface_levels() {
+            worker.surface_levels = kept;
+        }
         chunk
             .prime_heightmaps(&[
                 HeightmapType::MotionBlocking,
@@ -100,6 +109,9 @@ pub struct ProtoChunk {
             .map_err(stage("heightmaps"))?;
         chunk.set_generation_stage(PreLightChunkStage::Terrain);
 """, """        worker.timings.carvers += lap(&mut clock);
+        if plain && let Some(kept) = aquifer.take_surface_levels() {
+            worker.surface_levels = kept;
+        }
         after_step("caves", &mut chunk);
         chunk
             .prime_heightmaps(&[

@@ -109,7 +109,8 @@ impl<'r> GenSection<'r> {
     }
     /// Write `len` consecutive values at (`x`, `y_start..y_start+len`, `z`) with
     /// `state`, all inside this section, as `len` calls to `set` from the top
-    /// down; returns how many previous blocks were `air`.
+    /// down; returns how many blocks went from `air` to another state (0 when `state` is air), what
+    /// the section's non-air count grows by.
     pub fn fill_run(
         &mut self,
         x: i32,
@@ -143,14 +144,14 @@ impl<'r> GenSection<'r> {
             Store::Narrow(values) => {
                 for y in y_start..y_start + len {
                     let slot = &mut values[index(y)];
-                    added += u16::from(u32::from(*slot) == air.0);
+                    added += u16::from(u32::from(*slot) == air.0 && state != air);
                     *slot = state.0 as u16;
                 }
             }
             Store::Wide(values) => {
                 for y in y_start..y_start + len {
                     let slot = &mut values[index(y)];
-                    added += u16::from(*slot == air.0);
+                    added += u16::from(*slot == air.0 && state != air);
                     *slot = state.0;
                 }
             }

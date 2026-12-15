@@ -76,6 +76,9 @@ pub struct Folders {
     pub data: PathBuf,
     /// `dirs::config_dir()`: ~/.config (XDG_CONFIG_HOME), the same as `data` elsewhere.
     pub config: PathBuf,
+    /// `dirs::data_local_dir()`: %LOCALAPPDATA% on Windows (which may be redirected apart from
+    /// %APPDATA%), the same as `data` elsewhere.
+    pub local: PathBuf,
 }
 
 impl Folders {
@@ -84,6 +87,7 @@ impl Folders {
             home: dirs::home_dir()?,
             data: dirs::data_dir()?,
             config: dirs::config_dir()?,
+            local: dirs::data_local_dir()?,
         })
     }
 }
@@ -145,6 +149,13 @@ pub fn known_folders(os: Os, f: &Folders) -> Vec<(&'static str, PathBuf)> {
         ],
         Os::Windows => vec![
             (OFFICIAL, f.data.join(".minecraft")),
+            // The Minecraft Launcher from the Microsoft Store (or the Xbox app) keeps Java Edition in its
+            // package's folder under %LOCALAPPDATA%, not in %APPDATA%\.minecraft.
+            (
+                "the Minecraft Launcher from the Microsoft Store",
+                f.local
+                    .join("Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Roaming/.minecraft"),
+            ),
             ("Prism Launcher", f.data.join("PrismLauncher")),
             ("Modrinth App", f.data.join("ModrinthApp")),
             ("ATLauncher", f.data.join("ATLauncher")),

@@ -218,6 +218,7 @@ fn curseforge_and_modrinth_app_instances_are_their_game_folders() {
         home: root.clone(),
         data: root.join("data"),
         config: root.join("config"),
+        local: root.join("data"),
     };
     let found = scan(Os::MacOs, &folders);
     let short: Vec<_> = found

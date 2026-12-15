@@ -320,6 +320,19 @@ impl HostApp {
                 }
             }
         }
+        // A sign-in from the "Minecraft wasn't found" screen: show where it is; signed in, set up again.
+        if let Some(state) = self.setup.sign_in.as_ref().map(|s| s.state()) {
+            if self.setup.sign_in_state.as_ref() != Some(&state) {
+                self.setup.sign_in_state = Some(state.clone());
+                changed = true;
+                if let horizon_launcher::account::SignInState::Done(result) = &state {
+                    self.setup.sign_in = None;
+                    if result.is_ok() && self.view == View::Setup {
+                        self.create(cx);
+                    }
+                }
+            }
+        }
         self.poll();
         self.sample();
         if self.dash.schedule_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {

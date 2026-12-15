@@ -1,0 +1,4 @@
+# Horizon's public Microsoft app (Azure) ID, compiled in so HorizonX can sign in with Microsoft: without it a PC
+# with no Minecraft install has no way to get the game files (horizonx-core account::client_id).
+[env]
+HORIZON_MSA_CLIENT_ID = "331e08f8-172d-43b9-835a-3108c2fcdbf3"
