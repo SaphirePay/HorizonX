@@ -3,6 +3,7 @@
 
 Usage: python -I tools/v2/leakrig.py --exe HEAP_PROFILE_EXE --bots BOTS_EXE --resources RES_DIR --out OUT_DIR
            [--cycles 2] [--players 10] [--play 150] [--idle 90] [--behaviour mixed] [--port 25640] [--top 30]
+           [--no-profile]   any build (a release one too): memory per snapshot only, no heap by code
 
 The engine must be a heap-profile build (`--features heap-profile`): it writes heap-profile.txt (live sampled
 bytes by call stack) every 15 s. The rig makes a fresh offline creative server in OUT_DIR/server-<time> (127.0.0.1 only),
@@ -122,12 +123,17 @@ def main():
                 sys.exit('the server did not start: see server.log')
             time.sleep(1)
 
+        profiled = '--no-profile' not in sys.argv
+
         def snap(label):
-            text = fresh_dump(server, time.time())
+            if profiled:
+                text = fresh_dump(server, time.time())
+                total, rows = parse(text)
+                (out / f'heap-{label}.txt').write_text(text, encoding='utf-8')
+            else:
+                total, rows = 0, []
             private, working = memory(handle)
-            total, rows = parse(text)
             snaps.append((label, private, working, total, rows))
-            (out / f'heap-{label}.txt').write_text(text, encoding='utf-8')
             print(f'{label}: private {private} MB, working set {working} MB, live heap {total >> 20} MB', flush=True)
 
         time.sleep(20)
@@ -142,7 +148,10 @@ def main():
                 sys.exit(f'the bots failed (exit {run.returncode}): see {out / f"bots-{c}.log"}')
             time.sleep(idle)
             snap(f'empty{c}')
-        report(out, exe, proc.pid, snaps, int(option('--top', '30')))
+        if profiled:
+            report(out, exe, proc.pid, snaps, int(option('--top', '30')))
+        else:
+            (out / 'report.txt').write_text(''.join(f'{l:8} private {p:6} MB  working set {w:6} MB\n' for l, p, w, _, _ in snaps))
     finally:
         try:
             proc.stdin.write(b'stop\n')
