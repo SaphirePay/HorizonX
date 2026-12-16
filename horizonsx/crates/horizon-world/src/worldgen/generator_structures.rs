@@ -316,6 +316,31 @@ impl StructureState {
     }
     /// Drop the cached starts, so that later chunks build fresh pieces (the
     /// pieces keep per-start placement state such as a shipwreck's height).
+    /// Let go of the cached starts no chunk can need again: those of chunks with no structure, and
+    /// structures every chunk of whose box is generated (`generated`), so no chunk places their
+    /// pieces again. The others keep what their pieces placed so far (a mineshaft's spawner, a
+    /// temple's chests), as vanilla keeps a start in its chunk until every chunk it reaches is done.
+    /// What is let go of is worked out again from the seed when asked (`/locate`, spawn rules).
+    /// Returns the chunks let go of and those kept.
+    pub(super) fn forget_settled_starts(&self, generated: &dyn Fn(i32, i32) -> bool) -> (usize, usize) {
+        let (mut dropped, mut kept) = (0, 0);
+        for shard in self.starts.shards.iter() {
+            shard.write().unwrap().retain(|_, starts| {
+                let keep = starts.iter().any(|start| {
+                    let b = &start.bounding_box;
+                    (b.min[0] >> 4..=b.max[0] >> 4).any(|x| (b.min[2] >> 4..=b.max[2] >> 4).any(|z| !generated(x, z)))
+                });
+                if keep {
+                    kept += 1;
+                } else {
+                    dropped += 1;
+                }
+                keep
+            });
+            shard.write().unwrap().shrink_to_fit();
+        }
+        (dropped, kept)
+    }
     pub(super) fn forget_starts(&self) {
         // As before, a build already in flight can publish after this clear.
         // Do not wait for work locks or retain initialized entries here.

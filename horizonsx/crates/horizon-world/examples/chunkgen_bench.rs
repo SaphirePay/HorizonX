@@ -362,6 +362,8 @@ fn main() -> Result<(), Error> {
             }
         }
     }
+    let trim_every: usize =
+        std::env::var("HORIZON_BENCH_TRIM_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let (x0, z0) = (center.0 - size / 2, center.1 - size / 2);
     let count = (size * size) as usize;
     let next = AtomicUsize::new(0);
@@ -382,6 +384,12 @@ fn main() -> Result<(), Error> {
                         }
                         let pos = ChunkPos::new(x0 + (i as i32 % size), z0 + (i as i32 / size));
                         *slots[i].lock().unwrap() = Some(worker.generate_proto(pos)?);
+                        // HORIZON_BENCH_TRIM_EVERY=N: the idle server's cache release every N chunks (with
+                        // --threads 1 nothing is mid-generation then): the chunks must come out the same.
+                        if trim_every > 0 && (i + 1) % trim_every == 0 {
+                            // No chunk counts as generated: only the chunks without structures go.
+                            std::hint::black_box(generator.trim_caches(&|_, _| false));
+                        }
                     }
                 })
             })

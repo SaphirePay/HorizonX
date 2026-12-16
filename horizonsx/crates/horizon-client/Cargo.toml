@@ -116,6 +116,8 @@ windows-mimalloc = []
 windows-segment-heap = []
 # HorizonsX: a sampling heap profiler as the allocator (horizon-threads heap_profile): which code holds the memory.
 heap-profile = ["horizon-threads/heap-profile"]
+# HorizonsX: the dedicated server's allocator, mimalloc 2 (horizon-threads mimalloc-v2).
+server-allocator = ["horizon-threads/mimalloc-v2"]
 
 # Its own name, not `probe`: Cargo copies every crate's examples into one target/<profile>/examples.
 [[example]]

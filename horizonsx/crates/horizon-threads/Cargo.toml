@@ -9,6 +9,8 @@ description = "Scheduling hints for the game's threads and its allocator, and th
 [features]
 # A sampling heap profiler as the global allocator (heap_profile.rs): a diagnostic build only.
 heap-profile = []
+# mimalloc 2 instead of 3 (servers): after a burst of players left, a server held 60-90 MB less, and peaked lower.
+mimalloc-v2 = ["libmimalloc-sys/v2"]
 
 [dependencies]
 mimalloc = { version = "0.1.52", default-features = false }

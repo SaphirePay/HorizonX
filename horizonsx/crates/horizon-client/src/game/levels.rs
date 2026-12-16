@@ -154,6 +154,10 @@ impl Levels {
         }
     }
 
+    /// The generators of the levels not in place, with their saves.
+    pub(super) fn parked_terrains(&self) -> Vec<(Arc<VanillaTerrain>, Arc<SaveDir>)> {
+        self.parked.values().filter_map(|p| Some((p.locator.clone()?, p.save.clone()))).collect()
+    }
     pub(super) fn parked_dims(&self) -> Vec<Dim> {
         self.parked.keys().copied().collect()
     }

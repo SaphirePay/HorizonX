@@ -235,6 +235,35 @@ pub fn release_free_memory() {
     release();
 }
 
+/// How long a pool thread sleeps between [`collect_this_thread`] calls while it has no work.
+pub const IDLE_COLLECT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Give back the free pages of this thread's own allocator heap. mimalloc frees a block that
+/// another thread allocated into the allocating thread's page, and only that thread can hand the
+/// page back once it is empty: a pool thread asleep with no work kept every page of the chunks it
+/// generated after the server thread unloaded them (hundreds of MB on a server players had left).
+/// Pool threads call this when they go idle and again every [`IDLE_COLLECT`] while they stay idle.
+pub fn collect_this_thread() {
+    // SAFETY: frees only pages no allocation uses, of this thread's heap.
+    unsafe {
+        libmimalloc_sys::mi_collect(true);
+    }
+}
+
+/// The allocator's own accounting, for leak hunts: with `HORIZON_ALLOCATOR_STATS=1` in the
+/// environment, mimalloc's statistics (reserved, committed, purged, pages, abandoned pages, by
+/// size class) are printed to stderr; otherwise nothing. Returns whether they were printed.
+pub fn print_allocator_stats() -> bool {
+    if std::env::var_os("HORIZON_ALLOCATOR_STATS").is_none_or(|v| v != "1") {
+        return false;
+    }
+    // SAFETY: prints to stderr through mimalloc's default output; no allocation is touched.
+    unsafe {
+        libmimalloc_sys::mi_stats_print_out(None, std::ptr::null_mut());
+    }
+    true
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn release() {
     // SAFETY: returns free heap pages of every arena to the OS; no live

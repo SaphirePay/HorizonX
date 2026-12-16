@@ -65,6 +65,43 @@ pub fn pool() -> &'static rayon::ThreadPool {
     })
 }
 
+/// HorizonsX: the two threads a region split lends the world's chunks and scheduled ticks on, started once and
+/// raised as the tick's threads are. The split used to start two threads every tick it ran (40-60 a second with a
+/// few regions): each exited with its allocator pages still holding the parts it had built, pages no other
+/// thread could hand back (hundreds of MB a server kept after its players left), and starting them cost system time.
+pub fn split_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .thread_name(|i| format!("horizonsx-split-{i}"))
+            .start_handler(|_| {
+                horizon_threads::favour_current();
+            })
+            .build()
+            .expect("the HorizonsX split threads start")
+    })
+}
+
+/// A job handed to a pool inside `in_place_scope`, joined like a scoped thread: its result, or its panic.
+pub struct Spawned<T>(std::sync::mpsc::Receiver<std::thread::Result<T>>);
+impl<T> Spawned<T> {
+    pub fn join(self) -> std::thread::Result<T> {
+        self.0.recv().unwrap_or_else(|_| Err(Box::new("the split job was dropped")))
+    }
+}
+/// Run `job` on `scope`'s pool; [`Spawned::join`] waits for it.
+pub fn spawn_in<'scope, T: Send + 'scope>(
+    scope: &rayon::Scope<'scope>,
+    job: impl FnOnce() -> T + Send + 'scope,
+) -> Spawned<T> {
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    scope.spawn(move |_| {
+        let _ = send.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)));
+    });
+    Spawned(receive)
+}
+
 /// HorizonsX: the threads the parallel phases share their work with ([`claim`]): the caller never waits for one
 /// that has not started (horizon_threads::share). `HORIZON_SHARE_POOL=0`: rayon's scoped [`pool`] as before.
 fn share_pool() -> &'static horizon_threads::share::SharePool {

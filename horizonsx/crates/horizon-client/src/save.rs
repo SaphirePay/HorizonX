@@ -2262,6 +2262,10 @@ pub struct SaveDir {
     entity_regions: Arc<RegionCache>,
     poi_regions: Arc<RegionCache>,
     pending: Arc<PendingWrites>,
+    /// The chunks written as finished (full) columns this session, a bit each by region
+    /// (`finished_chunks`): unlike the region headers, never a proto chunk a neighbour's decoration
+    /// wrote to, whose own structures are still to be placed.
+    finished: Mutex<HashMap<(i32, i32), [u64; 16]>>,
     sequence: AtomicU64,
     writer: Mutex<Option<Writer>>,
     outstanding: Arc<Outstanding>,
@@ -2305,6 +2309,7 @@ impl SaveDir {
             entity_regions: Default::default(),
             poi_regions: Default::default(),
             pending: Default::default(),
+            finished: Default::default(),
             sequence: AtomicU64::new(0),
             writer: Mutex::new(None),
             outstanding: Default::default(),
@@ -2425,6 +2430,27 @@ impl SaveDir {
     pub fn raw_chunk(&self, x: i32, z: i32) -> Option<NamedTag> {
         self.read_record("region", x, z)
     }
+    fn mark_finished(&self, x: i32, z: i32, finished: bool) {
+        if let Ok(mut map) = self.finished.lock() {
+            let bits = map.entry((x >> 5, z >> 5)).or_insert([0; 16]);
+            let bit = ((z & 31) << 5 | (x & 31)) as usize;
+            if finished {
+                bits[bit >> 6] |= 1 << (bit & 63);
+            } else {
+                bits[bit >> 6] &= !(1 << (bit & 63));
+            }
+        }
+    }
+    /// Whether `x, z` was saved as a finished column this session (queued or written). Chunks of
+    /// earlier sessions, and proto chunks saved for their neighbours, are not counted.
+    pub fn finished_this_session(&self, x: i32, z: i32) -> bool {
+        let bit = ((z & 31) << 5 | (x & 31)) as usize;
+        self.finished
+            .lock()
+            .ok()
+            .and_then(|f| f.get(&(x >> 5, z >> 5)).map(|bits| bits[bit >> 6] >> (bit & 63) & 1 == 1))
+            .unwrap_or(false)
+    }
     /// The references a saved chunk keeps for its structure start `name`
     /// (`StructureStart.getReferences`, saved as `references`): 0 for a chunk
     /// not saved yet, a start it does not have or one without the field.
@@ -2541,6 +2567,10 @@ impl SaveDir {
                 ((p.column.x, p.column.z), Some(tag))
             })
             .collect();
+        for p in protos {
+            // Saved for its neighbours, its own structures still to be placed.
+            self.mark_finished(p.column.x, p.column.z, false);
+        }
         self.write_records("region", records, false)
     }
     /// Entities saved for a chunk (`entities/`; older chunks may still keep
@@ -2573,6 +2603,17 @@ impl SaveDir {
             let mut batch = Vec::with_capacity(records.len());
             {
                 let mut pending = self.pending.lock().map_err(|_| "pending writes poisoned")?;
+                if folder == Folder::Region {
+                    // A deleted chunk is not finished; a finished column queued as such is (`save` and
+                    // `save_protos` mark their own, as both write tags).
+                    for (key, record) in &records {
+                        match record {
+                            Record::Chunk(..) => self.mark_finished(key.0, key.1, true),
+                            Record::Delete => self.mark_finished(key.0, key.1, false),
+                            _ => {}
+                        }
+                    }
+                }
                 for (key, record) in records {
                     let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
                     pending.insert((folder, key.0, key.1), (seq, record.clone()));
@@ -2724,6 +2765,9 @@ impl SaveDir {
             })
             .collect();
         self.write_records("region", records, true)?;
+        for c in chunks {
+            self.mark_finished(c.x, c.z, true);
+        }
         self.save_poi(chunks, true)?;
         Ok(chunks.len())
     }

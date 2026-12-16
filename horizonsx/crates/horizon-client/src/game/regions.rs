@@ -2756,18 +2756,17 @@ impl<'a> Game<'a> {
         let (world, block_ticks, sections_of) = (&mut self.world, &mut self.block_ticks, &mut self.random_tick_sections);
         let (chunks_ref, seeds_ref, tick_seeds_ref) = (&chunks, &seeds, &tick_seeds);
         // The entities are sorted below meanwhile, on this thread.
-        let parts = std::thread::scope(|scope| {
+        // On the two split threads (horizon_client::v2::split_pool), not two new threads a tick.
+        let parts = horizon_client::v2::split_pool().in_place_scope(|scope| {
             let timed = horizon_client::spans::enabled();
             // Timed on their threads, recorded here (the spans are this thread's).
             // Favoured as the tick threads are: resident regions fill every core meanwhile, and a split thread
             // at normal priority waited behind them (817 ms for 100 ms of work).
-            let worlds = scope.spawn(move || {
-                horizon_threads::favour_current();
+            let worlds = horizon_client::v2::spawn_in(scope, move || {
                 let t = timed.then(std::time::Instant::now);
                 (world.lend(n, of_chunk, seeds_ref), t.map(|t| t.elapsed()))
             });
-            let ticks = scope.spawn(move || {
-                horizon_threads::favour_current();
+            let ticks = horizon_client::v2::spawn_in(scope, move || {
                 let t = timed.then(std::time::Instant::now);
                 (block_ticks.lend(chunks_ref, tick_seeds_ref), t.map(|t| t.elapsed()))
             });

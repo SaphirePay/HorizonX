@@ -1431,6 +1431,15 @@ struct FrameCache {
     order: std::collections::VecDeque<FrameKey>,
     bytes: usize,
 }
+/// Let go of the compressed chunk frames kept for other players (up to [`SHARED_FRAME_BYTES`]),
+/// when nobody is online to be sent them; the bytes let go of.
+pub fn forget_shared_frames() -> usize {
+    let mut cache = SharedFrames::get().frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bytes = cache.bytes;
+    *cache = FrameCache::default();
+    bytes
+}
+
 impl SharedFrames {
     fn get() -> &'static Self {
         static FRAMES: std::sync::OnceLock<SharedFrames> = std::sync::OnceLock::new();

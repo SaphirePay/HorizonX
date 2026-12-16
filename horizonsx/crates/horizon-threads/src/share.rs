@@ -184,7 +184,15 @@ fn helper(shared: &Shared) {
                     if let Some(job) = queue.pop_front() {
                         break job;
                     }
-                    queue = shared.ready.wait(queue).unwrap_or_else(PoisonError::into_inner);
+                    let (woken, wait) =
+                        shared.ready.wait_timeout(queue, crate::IDLE_COLLECT).unwrap_or_else(PoisonError::into_inner);
+                    queue = woken;
+                    if wait.timed_out() && queue.is_empty() {
+                        // No work for a while: the pages of what this thread allocated and others freed go back.
+                        drop(queue);
+                        crate::collect_this_thread();
+                        queue = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                    }
                 }
             }
         };

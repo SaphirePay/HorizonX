@@ -506,7 +506,15 @@ fn warm_pool() -> Option<&'static WarmPool> {
                             let job = {
                                 let mut slot = pool.job.lock().unwrap();
                                 while slot.0 == done {
-                                    slot = pool.ready.wait(slot).unwrap();
+                                    let (woken, wait) =
+                                        pool.ready.wait_timeout(slot, horizon_threads::IDLE_COLLECT).unwrap();
+                                    slot = woken;
+                                    if wait.timed_out() && slot.0 == done {
+                                        // Idle: hand back the pages of the sections this thread encoded.
+                                        drop(slot);
+                                        horizon_threads::collect_this_thread();
+                                        slot = pool.job.lock().unwrap();
+                                    }
                                 }
                                 done = slot.0;
                                 slot.1.clone()
@@ -544,6 +552,14 @@ impl ChunkEncoder {
     }
     /// HorizonsX's memory report: the sections cached and the bytes their wire form and light
     /// layers hold (an `Arc` two entries share counts twice).
+    /// Let go of the sections and heightmaps kept from chunks sent (nobody online to be sent
+    /// them again); the sections and bytes let go of.
+    pub fn forget_cache(&self) -> (usize, usize) {
+        let size = self.cache_size();
+        *self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
+        *self.heights.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
+        size
+    }
     pub fn cache_size(&self) -> (usize, usize) {
         let cache = self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let bytes = cache

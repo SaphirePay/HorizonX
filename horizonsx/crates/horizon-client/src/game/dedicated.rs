@@ -622,6 +622,10 @@ struct ServerState {
     stop: bool,
     autosave: bool,
     empty_ticks: i32,
+    /// Ticks with nobody on and no pregeneration (paused or not), and the count when the idle caches
+    /// were last let go of (0: not yet this time).
+    quiet_ticks: u32,
+    released_at: u32,
     /// When the last passes of the loop ended, for the tick rate horizon-server shows.
     ticks: std::collections::VecDeque<Instant>,
     paused: bool,
@@ -1017,6 +1021,8 @@ impl Game<'_> {
             stop: false,
             autosave: true,
             empty_ticks: 0,
+            quiet_ticks: 0,
+            released_at: 0,
             ticks: Default::default(),
             paused: false,
             broadcast_console: props.broadcast_console_to_ops,
@@ -1052,6 +1058,24 @@ impl Game<'_> {
                 } else {
                     state.empty_ticks = 0;
                 }
+            }
+            // Nobody on and no pregeneration: once the chunks still on their way are done (10 s at the
+            // least), and every 5 minutes after while it stays so, every refillable cache goes. Counted
+            // here, not in the tick, as a paused server doesn't tick.
+            if players == 0 && self.pregen_level().is_none() {
+                state.quiet_ticks += 1;
+            } else {
+                state.quiet_ticks = 0;
+                state.released_at = 0;
+            }
+            // While paused the chunks on their way don't advance: release then too (what is let go of is
+            // safe with chunks in flight, they only refill it).
+            if state.quiet_ticks >= 200
+                && (state.released_at == 0 || state.quiet_ticks - state.released_at >= 6000)
+                && (!self.streaming.busy() || state.paused)
+            {
+                state.released_at = state.quiet_ticks;
+                self.release_idle_memory();
             }
             let paused = pause_after > 0 && state.empty_ticks >= pause_after;
             state.paused = paused;
@@ -1164,21 +1188,39 @@ impl Game<'_> {
         Ok(())
     }
 
+    /// Nobody online and no pregeneration for 10 s: let go of every cache that only speeds up serving
+    /// or generating chunks, in every level (parked ones too), then hand the freed pages back to the OS.
+    /// Without this a server kept what its busiest moment grew (hundreds of MB after players explored
+    /// and left: structure starts of every chunk checked, encoded sections, compressed frames).
+    fn release_idle_memory(&mut self) {
+        let mut terrains: Vec<_> = self.end.locator().map(|t| (t, self.save.clone())).into_iter().collect();
+        terrains.extend(self.levels.parked_terrains());
+        let trimmed: Vec<String> = terrains
+            .iter()
+            .map(|(terrain, save)| {
+                // A structure is done with once every chunk it reaches was saved finished (this session:
+                // older chunks count as not, which only keeps their structures' starts).
+                terrain.trim_caches(&|x, z| save.finished_this_session(x, z))
+            })
+            .collect();
+        horizon_client_render::light::release_scratch();
+        let (sections, encoded) = self.lan.as_ref().map_or((0, 0), |h| h.hub.encoder.forget_cache());
+        let frames = horizon_client::lan::conn::forget_shared_frames();
+        horizon_threads::release_free_memory();
+        horizon_threads::print_allocator_stats();
+        log::info!(
+            "HorizonsX idle: let go of the generator caches of {} levels ({}), {sections} encoded sections ({} MB), {} MB of shared chunk frames",
+            terrains.len(),
+            trimmed.join("; "),
+            encoded >> 20,
+            frames >> 20
+        );
+    }
+
     /// The chunks to keep loaded: the players' (lan_update_streaming). While
     /// nobody is online a dedicated server keeps none (vanilla has no spawn
     /// ticket), an integrated one the spawn chunk's.
     pub(super) fn update_dedicated_streaming(&mut self) {
-        // Nobody on and no pregeneration for 10 s: the generator's caches go, as the chunks have.
-        static IDLE_TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let busy = self.lan.as_ref().is_some_and(|h| !h.hub.guests.is_empty()) || self.pregen_runs_here();
-        if busy {
-            IDLE_TICKS.store(0, std::sync::atomic::Ordering::Relaxed);
-        } else if IDLE_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 200
-            && let Some(terrain) = self.end.locator()
-        {
-            terrain.trim_caches();
-            horizon_client_render::light::release_scratch();
-        }
         let rule = self.ui.rules.bool("spectators_generate_chunks");
         let guest = self.lan.as_ref().and_then(|h| {
             h.hub

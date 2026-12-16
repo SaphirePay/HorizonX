@@ -813,7 +813,19 @@ impl Streaming {
                                         break job.job;
                                     }
                                     if released {
-                                        queue = shared.ready.wait(queue).unwrap();
+                                        // Asleep without work: chunks this worker generated are freed by
+                                        // the server thread into this worker's heap, which only this
+                                        // thread can hand back to the OS.
+                                        let (woken, wait) = shared
+                                            .ready
+                                            .wait_timeout(queue, horizon_threads::IDLE_COLLECT)
+                                            .unwrap();
+                                        queue = woken;
+                                        if wait.timed_out() && queue.is_empty() {
+                                            drop(queue);
+                                            horizon_threads::collect_this_thread();
+                                            queue = shared.queue.lock().unwrap();
+                                        }
                                         continue;
                                     }
                                     let (woken, wait) =
@@ -829,6 +841,7 @@ impl Streaming {
                                         faces = None;
                                         mesh_scratch = MeshScratch::default();
                                         released = true;
+                                        horizon_threads::collect_this_thread();
                                         // The allocator keeps freed pages until memory
                                         // runs short: once every worker has freed its own,
                                         // hand them back.

@@ -2438,7 +2438,7 @@ trait SeededPipeline: Send + Sync {
     ) -> Result<(), String>;
     fn forget_structure_starts(&self);
     /// Let go of the caches that only speed generation up (`OverworldGenerator::trim_caches`).
-    fn trim_caches(&self);
+    fn trim_caches(&self, generated: &dyn Fn(i32, i32) -> bool) -> String;
     fn ring_positions(&self, worker: &mut WorkerState, set: &str) -> Option<Vec<ChunkPos>>;
     fn spawn_position(&self) -> Result<[i32; 2], GeneratorError>;
     fn region_random(&self, center: ChunkPos) -> Box<dyn super::structure::legacy::PieceRandom>;
@@ -2586,14 +2586,22 @@ where
             structures.forget_starts();
         }
     }
-    fn trim_caches(&self) {
+    fn trim_caches(&self, generated: &dyn Fn(i32, i32) -> bool) -> String {
         // Worked out again from the seed when asked: nothing a chunk reads changes.
         *self.biome_cache.lock().unwrap() = BiomeChunks::default();
         *self.carver_cache.lock().unwrap() = HashMap::new();
         if let Some(structures) = &self.structures {
-            structures.registry.pools.forget_decoded();
-            structures.resources.forget_templates();
+            // Starts first: the settled ones free the templates their pieces held.
+            let (starts, kept) = structures.forget_settled_starts(generated);
+            let pools = structures.registry.pools.forget_decoded();
+            let (templates, held) = structures.resources.forget_templates();
+            // The starts cache had one entry for every chunk ever checked, each structure's pieces with
+            // their templates: it grew with every area explored and was never let go of.
+            return format!(
+                "starts of {starts} chunks ({kept} kept: structures reaching ungenerated chunks), {templates} templates ({held} still in use), {pools} pools"
+            );
         }
+        String::new()
     }
     fn ring_positions(&self, worker: &mut WorkerState, set: &str) -> Option<Vec<ChunkPos>> {
         self.structures.as_ref()?.ring_positions(
@@ -3270,8 +3278,9 @@ impl OverworldGenerator {
     /// Let go of the caches that only speed generation up (the neighbours' biome chunks, the carvers' corner
     /// biomes): a server that has stopped generating gives their memory back. They fill again as chunks
     /// generate; every chunk is what it would have been.
-    pub fn trim_caches(&self) {
-        self.pipeline.trim_caches();
+    /// `generated` tells the chunks already generated (saved): structures all inside them let go too.
+    pub fn trim_caches(&self, generated: &dyn Fn(i32, i32) -> bool) -> String {
+        self.pipeline.trim_caches(generated)
     }
     /// The chunks an older version generated, which new chunks blend with
     /// (`Blender.of`); set once, before chunks are generated.

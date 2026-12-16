@@ -300,8 +300,11 @@ impl std::fmt::Debug for StructureResources {
 impl StructureResources {
     /// Let go of the loaded templates: read again from their files when next asked for. Pieces already built
     /// keep the templates they hold.
-    pub fn forget_templates(&self) {
-        *self.templates.write().unwrap() = HashMap::new();
+    /// Let go of the loaded templates; how many there were, and how many of them something else still holds.
+    pub fn forget_templates(&self) -> (usize, usize) {
+        let all = std::mem::take(&mut *self.templates.write().unwrap());
+        let held = all.values().flatten().filter(|t| Arc::strong_count(t) > 1).count();
+        (all.len(), held)
     }
     pub fn new(
         registry: &'static BlockRegistry,
