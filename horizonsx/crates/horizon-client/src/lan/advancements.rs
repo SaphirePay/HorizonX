@@ -15,6 +15,7 @@ use std::{
     path::Path,
 };
 
+#[derive(Default)]
 pub struct ServerAdvancements {
     tree: std::sync::Arc<Tree>,
     kids: Vec<Vec<usize>>,
@@ -35,11 +36,11 @@ pub struct FirstTick {
 
 impl ServerAdvancements {
     pub fn load(resources: &Path, overlay: &horizon_world::loot::PackOverlay) -> Self {
-        let tree = Tree::shared(&resources.join("data"), overlay);
+        let tree = crate::telemetry::boot_timed("adv: tree", || Tree::shared(&resources.join("data"), overlay));
         let kids = tree.children();
         let layout = tree.layout();
         let mut recipes = BTreeMap::new();
-        super::recipes::recipes(&resources.join("data/minecraft/recipe"), "", &mut recipes);
+        crate::telemetry::boot_timed("adv: recipe jsons", || super::recipes::recipes(&resources.join("data/minecraft/recipe"), "", &mut recipes));
         super::recipes::overlay_recipes(overlay, &mut recipes);
         let mut groups = HashMap::new();
         for r in recipes.values() {
@@ -53,7 +54,7 @@ impl ServerAdvancements {
             kids,
             layout,
             recipes,
-            displays: RecipeIndex::load(resources, overlay),
+            displays: crate::telemetry::boot_timed("adv: recipe index", || RecipeIndex::load(resources, overlay)),
             groups,
         }
     }

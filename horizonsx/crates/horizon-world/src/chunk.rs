@@ -180,6 +180,36 @@ impl BlockState {
         }
         Tag::Compound(map)
     }
+    /// Whether `tag` is this state: `Self::from_nbt(tag)` would succeed and equal `self`. Compared in place, with
+    /// nothing allocated (block tables check 35,723 states this way at every start).
+    pub fn matches_nbt(&self, tag: &Tag) -> bool {
+        let same = |java: &crate::nbt::JavaString, text: &str| java.0.iter().copied().eq(text.encode_utf16());
+        if let Tag::String(name) = tag {
+            return self.properties.is_empty() && same(name, &self.name);
+        }
+        let Tag::Compound(entries) = tag else {
+            return false;
+        };
+        let field = |key: &str| entries.iter().find(|(k, _)| same(k, key)).map(|(_, v)| v);
+        let Some(Tag::String(name)) = field("id") else {
+            return false;
+        };
+        if !same(name, &self.name) {
+            return false;
+        }
+        match field("properties") {
+            None => self.properties.is_empty(),
+            Some(Tag::Compound(map)) => {
+                map.len() == self.properties.len()
+                    && map.iter().all(|(k, v)| {
+                        let Tag::String(v) = v else { return false };
+                        self.properties.iter().any(|(key, value)| same(k, key) && same(v, value))
+                    })
+            }
+            Some(_) => false,
+        }
+    }
+
     pub fn from_nbt(tag: &Tag) -> io::Result<Self> {
         if let Tag::String(name) = tag {
             return Ok(Self {
@@ -986,5 +1016,30 @@ mod tests {
             get_times[1][0],
             get_times[0][0] / get_times[1][0]
         );
+    }
+}
+
+#[cfg(test)]
+mod matches_nbt_tests {
+    use super::*;
+
+    /// `matches_nbt` says what decoding and comparing said, for every state against its own tag and its neighbour's.
+    /// Runs with HORIZON_RESOURCES set to the prepared resources.
+    #[test]
+    fn matches_nbt_agrees_with_decoding() {
+        let Some(root) = std::env::var_os("HORIZON_RESOURCES").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let registry = crate::level::data::load_registry(&root).expect("registry");
+        let tags: Vec<Tag> = (0..registry.len())
+            .map(|i| registry.state(crate::registry::BlockStateId(i as u32)).unwrap().to_nbt())
+            .collect();
+        for i in 0..registry.len() {
+            let state = registry.state(crate::registry::BlockStateId(i as u32)).unwrap();
+            for tag in [&tags[i], &tags[(i + 1) % tags.len()], &Tag::String("minecraft:stone".into())] {
+                let decoded = BlockState::from_nbt(tag).ok();
+                assert_eq!(state.matches_nbt(tag), decoded.as_ref() == Some(state), "{state:?}");
+            }
+        }
     }
 }

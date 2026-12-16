@@ -180,16 +180,11 @@ impl Decoration {
             .tags;
         let mut ids = BTreeMap::<String, FeatureIdentity>::new();
         let mut names = Vec::new();
-        let mut features = Vec::new();
+        // Identities in first-use order here; the features themselves are decoded after, on several threads.
         let mut identity = |name: &str| -> FeatureIdentity {
             *ids.entry(name.to_owned()).or_insert_with(|| {
                 let id = FeatureIdentity(names.len() as u32);
                 names.push(name.to_owned());
-                features.push(
-                    catalog
-                        .placed_feature_with_blocks(&Value::from(name).to_string(), &bindings)
-                        .map_err(|e| e.to_string()),
-                );
                 id
             })
         };
@@ -230,6 +225,31 @@ impl Decoration {
                 steps.push(list);
             }
             plan.push((id, steps));
+        }
+        // Each placed feature decoded on its own (171 of them took 0.2 s of a world's first opening, one after
+        // another): spread over the cores, each in its identity's slot, so the list is the same.
+        let slots: Vec<std::sync::OnceLock<_>> = names.iter().map(|_| std::sync::OnceLock::new()).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(names.len()).max(1);
+        let decode_started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(name) = names.get(i) else { break };
+                        let _ = slots[i].set(
+                            catalog
+                                .placed_feature_with_blocks(&Value::from(name.as_str()).to_string(), &bindings)
+                                .map_err(|e| e.to_string()),
+                        );
+                    }
+                });
+            }
+        });
+        let features: Vec<_> = slots.into_iter().map(|slot| slot.into_inner().expect("every feature decoded")).collect();
+        if super::generator::boot_trace_on() {
+            eprintln!("boot: decoration: {} features on {threads} threads in {} ms", names.len(), decode_started.elapsed().as_millis());
         }
         let plan = FeatureDecorationPlan::new(plan).map_err(|e| resource(e.to_string()))?;
         let weather = BiomeWeatherBindings::new(&bindings).ok();

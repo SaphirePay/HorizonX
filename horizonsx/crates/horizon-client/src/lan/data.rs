@@ -67,6 +67,25 @@ struct Entries {
     from_pack: Vec<bool>,
 }
 
+/// `SyncData::id`, from its parts (the recipes are worked out before the rest of it is there).
+fn id_in(builtin: &Builtin, dynamic: &Dynamic, registry: &str, name: &str) -> Option<i32> {
+    if registry == "minecraft:data_component_type"
+        && dynamic.custom_components
+        && let Some(id) = horizon_protocol::item::custom::id(name)
+    {
+        return Some(id);
+    }
+    if let Some(ids) = builtin.get(registry) {
+        return ids.id(name);
+    }
+    dynamic
+        .registries
+        .get(registry)?
+        .iter()
+        .position(|(n, _)| n == name)
+        .map(|i| i as i32)
+}
+
 pub struct SyncData {
     pub content_identity: Option<[u8; 32]>,
     pub builtin: Builtin,
@@ -206,6 +225,25 @@ impl SyncData {
         resources: &Path,
         overlay: &horizon_world::loot::PackOverlay,
     ) -> Result<Self, String> {
+        // The advancements (their tree, the recipe files and the recipe book's index: 0.8 s) on a thread of their
+        // own, beside the registries, tags and recipes, which don't read them: they were read one after another
+        // at the server's start, last before it took players.
+        std::thread::scope(|scope| {
+            let advancements = std::thread::Builder::new()
+                .name("Server data: advancements".into())
+                .spawn_scoped(scope, || {
+                    crate::telemetry::boot_timed("sync: advancements", || super::advancements::ServerAdvancements::load(resources, overlay))
+                })
+                .map_err(|e| e.to_string())?;
+            let mut sync = Self::load_rest(resources, overlay)?;
+            sync.advancements = advancements.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            Ok(sync)
+        })
+    }
+
+    /// `load` but the advancements (`ServerAdvancements::default`, which `load` replaces).
+    fn load_rest(resources: &Path, overlay: &horizon_world::loot::PackOverlay) -> Result<Self, String> {
+        let started = std::time::Instant::now();
         let builtin = Builtin::find(resources)
             .and_then(|p| Builtin::load(&p).ok())
             .ok_or("registries.json not found next to the resources")?;
@@ -243,31 +281,33 @@ impl SyncData {
             );
             registries.push(((*key).to_owned(), e));
         }
+        crate::telemetry::boot_mark(&format!("sync: registries took {} ms", started.elapsed().as_millis()));
         // The world's packs' dialogs joined the registry above
         // (`pack_entries`); their `minecraft:dialog` tags join the root's here,
         // for the Quick Actions key and `show_dialog`.
-        let mut tags = Self::load_tags(&root, &builtin, &dynamic);
+        let mut tags = crate::telemetry::boot_timed("sync: tags", || Self::load_tags(&root, &builtin, &dynamic));
         Self::merge_dialog_tags(&mut tags, &root, overlay, &builtin, &dynamic);
         let content_identity = if resources.join(crate::content_identity::MARKER).exists()
             || horizon_protocol::item::custom::entries().next().is_some()
         {
-            Some(crate::content_identity::identity(resources).map_err(|error| error.to_string())?)
+            Some(crate::telemetry::boot_timed("sync: content identity", || crate::content_identity::identity(resources)).map_err(|error| error.to_string())?)
         } else {
             None
         };
-        let mut sync = Self {
+        let recipes = crate::telemetry::boot_timed("sync: recipes", || {
+            super::recipes::update_recipes_with(resources, &tags, &|registry, name| id_in(&builtin, &dynamic, registry, name), overlay)
+        });
+        Ok(Self {
             content_identity,
             builtin,
             dynamic,
             registries,
             tags,
             features: vec!["minecraft:vanilla".to_owned()],
-            commands: super::commands::CommandTree::load(resources),
-            recipes: Vec::new(),
-            advancements: super::advancements::ServerAdvancements::load(resources, overlay),
-        };
-        sync.recipes = super::recipes::update_recipes(resources, &sync, overlay);
-        Ok(sync)
+            commands: crate::telemetry::boot_timed("sync: commands", || super::commands::CommandTree::load(resources)),
+            recipes,
+            advancements: Default::default(),
+        })
     }
 
     /// MinecraftServer.reloadResources: `/reload` keeps the synchronized
@@ -293,21 +333,7 @@ impl SyncData {
 
     /// The id of a name in a built-in or synchronized registry.
     pub fn id(&self, registry: &str, name: &str) -> Option<i32> {
-        if registry == "minecraft:data_component_type"
-            && self.dynamic.custom_components
-            && let Some(id) = horizon_protocol::item::custom::id(name)
-        {
-            return Some(id);
-        }
-        if let Some(ids) = self.builtin.get(registry) {
-            return ids.id(name);
-        }
-        self.dynamic
-            .registries
-            .get(registry)?
-            .iter()
-            .position(|(n, _)| n == name)
-            .map(|i| i as i32)
+        id_in(&self.builtin, &self.dynamic, registry, name)
     }
 
     /// ClientboundRegistryDataPacket per registry. With `known_pack` the

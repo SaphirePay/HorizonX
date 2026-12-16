@@ -18564,18 +18564,18 @@ impl GameCpuResources {
         })
     }
     fn load_new(root: &std::path::Path) -> Result<Self> {
-        let document = horizon_client::mobs::EntityModelDocument::load(root).ok();
-        let model = |key| document.as_ref().and_then(|document| document.model(key)).map(Arc::new);
+        let document = horizon_client::mobs::EntityModelDocument::take_kept(root);
+        let model = |key| document.as_deref().and_then(|document| document.model(key)).map(Arc::new);
         Ok(Self {
             painting_variants: Arc::new(paintings::PaintingVariants::load(root)),
             frame_model: Arc::new(frames::bake_frame(root, "item_frame")),
             glow_frame_model: Arc::new(frames::bake_frame(root, "glow_item_frame")),
             map_frame_model: Arc::new(frames::bake_frame(root, "item_frame_map")),
             glow_map_frame_model: Arc::new(frames::bake_frame(root, "glow_item_frame_map")),
-            armor_stand_assets: Arc::new(armor_stands::ArmorStandAssets::load(root, document.as_ref())),
+            armor_stand_assets: Arc::new(armor_stands::ArmorStandAssets::load(root, document.as_deref())),
             waypoint_styles: Arc::new(horizon_client::locator_bar::WaypointStyles::load(root)),
-            boat_models: Arc::new(boats::BoatModels::load(document.as_ref())),
-            cart_models: Arc::new(minecarts::CartModels::load(document.as_ref())),
+            boat_models: Arc::new(boats::BoatModels::load(document.as_deref())),
+            cart_models: Arc::new(minecarts::CartModels::load(document.as_deref())),
             crystal_model: model("minecraft:end_crystal#main"),
             cushion_model: model("minecraft:cushion#main"),
             dragon_model: model("minecraft:ender_dragon#main"),
@@ -19248,6 +19248,16 @@ fn load_resources(
     if headless {
         lan::preload_sync_data_early(&root);
     }
+    // The GUI sprites' metadata and the language read beside the tables (they were the last 50 ms of the
+    // resources on a server); set at the same point as before, from the same root (a pack failure reads them again).
+    let early_ui = (!menu).then(|| {
+        let (from, language) = (root.clone(), settings.language.clone());
+        std::thread::Builder::new().name("ui metadata + language".into()).spawn(move || {
+            horizon_client::telemetry::boot_timed("ui metadata", || horizon_client::ui::load_metadata(&from));
+            let lang = horizon_client::telemetry::boot_timed("language", || horizon_client::lang::Language::load(&[&from], &language));
+            (from, lang)
+        })
+    });
     let threads = settings.horizon.worker_threads();
     // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
     // published at once so the title screen can appear while the world bundle
@@ -19352,11 +19362,16 @@ fn load_resources(
     log::info!("load pack tables: {:.2}s, {} MB", started.elapsed().as_secs_f32(), horizon_bench::rss_bytes(std::process::id()).unwrap_or(0) >> 20);
     progress.set(4);
     if !menu {
-        horizon_client::ui::load_metadata(&root);
-        horizon_client::lang::set(horizon_client::lang::Language::load(
-            &[&root],
-            &settings.language,
-        ));
+        match early_ui.and_then(|thread| thread.ok()).and_then(|thread| thread.join().ok()) {
+            Some((from, language)) if from == root => horizon_client::lang::set(language),
+            _ => {
+                horizon_client::telemetry::boot_timed("ui metadata", || horizon_client::ui::load_metadata(&root));
+                horizon_client::telemetry::boot_timed("language", || horizon_client::lang::set(horizon_client::lang::Language::load(
+                    &[&root],
+                    &settings.language,
+                )));
+            }
+        }
     }
     progress.set(5);
     let resources = Resources {
@@ -19518,12 +19533,18 @@ fn load_rest_gameplay(
     };
     let load_transformers = || -> Result<_> {
         let transformers = horizon_client::telemetry::boot_timed("transformers", || horizon_client::block_transform::Transformers::load(root, registry))?;
-        let models = horizon_client::telemetry::boot_timed("player models", || (
-            perspective::player_type(root),
-            player_arms(root, "minecraft:player#main"),
-            player_arms(root, "minecraft:player_slim#main"),
-            horizon_client::mobs::load_model(root, "minecraft:spin_attack#main"),
-        ));
+        // One parse of entity-models.json for all four, kept for the game's own models (`load_new`).
+        let models = horizon_client::telemetry::boot_timed("player models", || {
+            let document = horizon_client::mobs::EntityModelDocument::load_kept(root);
+            let document = document.as_deref();
+            let arms = |key: &str| player_arms_of(document, key);
+            (
+                perspective::player_type_with(root, document),
+                arms("minecraft:player#main"),
+                arms("minecraft:player_slim#main"),
+                document.and_then(|d| d.model("minecraft:spin_attack#main")),
+            )
+        });
         Ok((transformers, models))
     };
     fn text<T, E: std::fmt::Display>(result: std::result::Result<T, E>) -> std::result::Result<T, String> {
@@ -20595,6 +20616,7 @@ pub fn run() -> Result<()> {
     // Snapshots of derived tables live in the game folder, never beside the
     // shared resources.
     Behaviours::set_cache_dir(std::env::current_dir()?.join(".horizon-cache"));
+    horizon_client::blocks::BlockFacts::set_cache_dir(std::env::current_dir()?.join(".horizon-cache"));
     if !synchronous_startup(&options) {
         return run_loading(options, early_settings, vanilla_root, None, started);
     }
@@ -20610,6 +20632,12 @@ pub fn run() -> Result<()> {
         &early_settings.mods.enabled,
         &options.dev_mods,
     );
+    // A server's silent audio (the sound events it names) reads only the resources' sounds: it loads beside them,
+    // where it waited after them (~45 ms of the start).
+    let silent = (!options.execution_role.is_client() || options.headless).then(|| {
+        let root = options.resources.clone();
+        (root.clone(), std::thread::spawn(move || horizon_client::telemetry::boot_timed("silent audio", || Audio::silent(&root))))
+    });
     let loaded = load_resources(
         options.resources.clone(),
         launch_world(&options),
@@ -20625,7 +20653,11 @@ pub fn run() -> Result<()> {
     let gui = loaded.gui.ok_or("missing menu bundle")?;
     options.resources = loaded.root.clone();
     let audio = if !options.execution_role.is_client() || options.headless {
-        horizon_client::telemetry::boot_timed("silent audio", || Audio::silent(&options.resources))
+        match silent {
+            // The same root the resources loaded from (a pack that failed to load changes it).
+            Some((root, thread)) if root == options.resources => thread.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            _ => horizon_client::telemetry::boot_timed("silent audio", || Audio::silent(&options.resources)),
+        }
     } else {
         Audio::with_device(&options.resources, &early_settings.sound_device)
     };
@@ -20652,8 +20684,8 @@ pub fn run() -> Result<()> {
 
 /// The right and left arms of a player model layer (`PlayerModel.rightArm`
 /// and `leftArm`, with their sleeves).
-fn player_arms(root: &std::path::Path, key: &str) -> [Option<horizon_client::mobs::Part>; 2] {
-    let model = horizon_client::mobs::load_model(root, key);
+fn player_arms_of(document: Option<&horizon_client::mobs::EntityModelDocument>, key: &str) -> [Option<horizon_client::mobs::Part>; 2] {
+    let model = document.and_then(|d| d.model(key));
     ["right_arm", "left_arm"].map(|name| {
         model
             .as_ref()

@@ -497,40 +497,52 @@ pub struct ItemRenderer {
 
 /// Every `items/**/*.json` client item definition, by identifier.
 fn load_definitions(root: &Path) -> BTreeMap<String, ClientItem> {
-    fn walk(dir: &Path, rel: &str, namespace: &str, out: &mut BTreeMap<String, ClientItem>) {
+    /// Every `.json` under `dir` as (id, path); a folder is known from the listing itself, not asked of the disk
+    /// again for every file.
+    fn walk(dir: &Path, rel: &str, namespace: &str, out: &mut Vec<(String, std::path::PathBuf)>) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                continue;
-            };
+            let name = entry.file_name().to_string_lossy().into_owned();
             let rel = if rel.is_empty() {
                 name
             } else {
                 format!("{rel}/{name}")
             };
-            if path.is_dir() {
+            let path = entry.path();
+            let is_dir = match entry.file_type() {
+                Ok(t) if t.is_symlink() => path.is_dir(),
+                Ok(t) => t.is_dir(),
+                Err(_) => path.is_dir(),
+            };
+            if is_dir {
                 walk(&path, &rel, namespace, out);
-            } else if let Some(id) = rel.strip_suffix(".json")
-                && let Some(item) = fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|t| ClientItem::from_json(&t).ok())
-            {
-                out.insert(format!("{namespace}:{id}"), item);
+            } else if let Some(id) = rel.strip_suffix(".json") {
+                out.push((format!("{namespace}:{id}"), path));
             }
         }
     }
-    let mut out = BTreeMap::new();
+    let mut files = Vec::new();
     let Ok(namespaces) = fs::read_dir(root.join("assets")) else {
-        return out;
+        return BTreeMap::new();
     };
     for ns in namespaces.flatten() {
         let namespace = ns.file_name().to_string_lossy().into_owned();
-        walk(&ns.path().join("items"), "", &namespace, &mut out);
+        walk(&ns.path().join("items"), "", &namespace, &mut files);
     }
-    out
+    // The ~1,600 definitions read and parsed on several threads (one after another they were most of the item
+    // renderer's 0.3 s at a server's start); the map orders them as before.
+    use rayon::prelude::*;
+    files
+        .into_par_iter()
+        .filter_map(|(id, path)| {
+            let item = fs::read_to_string(&path).ok().and_then(|t| ClientItem::from_json(&t).ok())?;
+            Some((id, item))
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect()
 }
 
 impl ItemRenderer {
@@ -1042,5 +1054,49 @@ mod tests {
         assert_eq!(transform_normal(m, Vec3::X), Vec3::X);
         let r = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
         assert!((transform_normal(r, Vec3::Z) - Vec3::X).length() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod parallel_definitions_tests {
+    use super::*;
+
+    /// The definitions as they were read before: one file at a time.
+    fn walked(root: &Path) -> BTreeMap<String, ClientItem> {
+        fn walk(dir: &Path, rel: &str, namespace: &str, out: &mut BTreeMap<String, ClientItem>) {
+            let Ok(entries) = fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let rel = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+                if path.is_dir() {
+                    walk(&path, &rel, namespace, out);
+                } else if let Some(id) = rel.strip_suffix(".json")
+                    && let Some(item) = fs::read_to_string(&path).ok().and_then(|t| ClientItem::from_json(&t).ok())
+                {
+                    out.insert(format!("{namespace}:{id}"), item);
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        for ns in fs::read_dir(root.join("assets")).unwrap().flatten() {
+            let namespace = ns.file_name().to_string_lossy().into_owned();
+            walk(&ns.path().join("items"), "", &namespace, &mut out);
+        }
+        out
+    }
+
+    /// Runs with HORIZON_RESOURCES set to the prepared resources.
+    #[test]
+    fn parallel_definitions_match_the_walk() {
+        let Some(root) = std::env::var_os("HORIZON_RESOURCES").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let (old, new) = (walked(&root), load_definitions(&root));
+        assert!(old.len() > 1000, "{} items", old.len());
+        assert_eq!(old.keys().collect::<Vec<_>>(), new.keys().collect::<Vec<_>>());
+        for (id, item) in &old {
+            assert_eq!(format!("{item:?}"), format!("{:?}", new[id]), "{id}");
+        }
     }
 }

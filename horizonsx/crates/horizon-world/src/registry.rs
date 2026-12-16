@@ -273,10 +273,13 @@ impl<'r> BlockTableFile<'r> {
             }
             let mut id = 0u32;
             while let Some(tag) = states.next_element()? {
-                let state =
-                    BlockState::from_nbt(&tag).map_err(|_| states.error("invalid table state"))?;
-                if registry.state(BlockStateId(id)) != Some(&state) {
-                    return Err(states.error("table state identities differ"));
+                // Compared in place; only a state that differs is decoded, for the error it gets.
+                if !registry.state(BlockStateId(id)).is_some_and(|s| s.matches_nbt(&tag)) {
+                    let state =
+                        BlockState::from_nbt(&tag).map_err(|_| states.error("invalid table state"))?;
+                    if registry.state(BlockStateId(id)) != Some(&state) {
+                        return Err(states.error("table state identities differ"));
+                    }
                 }
                 id += 1;
             }

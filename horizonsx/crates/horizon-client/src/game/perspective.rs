@@ -150,17 +150,27 @@ static PLAYER_TYPES: Mutex<Vec<(PathBuf, Option<Arc<MobType>>)>> = Mutex::new(Ve
 /// world resources read it as the game starts (`load_world_rest`), so a join
 /// finds it; a resource pack change's new root is read once.
 pub(super) fn player_type(root: &Path) -> Option<Arc<MobType>> {
+    player_type_with(root, None)
+}
+
+/// `player_type`, from `document` when the caller parsed it already.
+pub(super) fn player_type_with(root: &Path, document: Option<&horizon_client::mobs::EntityModelDocument>) -> Option<Arc<MobType>> {
     let mut cache = PLAYER_TYPES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, kind)) = cache.iter().find(|(cached, _)| cached == root) {
         return kind.clone();
     }
-    let kind = load_player_type(root);
+    let kind = match document {
+        Some(document) => player_type_of(document),
+        None => load_player_type(root),
+    };
     cache.push((root.to_owned(), kind.clone()));
     kind
 }
 /// `player_type` from the document: the model and its layers from one parse.
 fn load_player_type(root: &Path) -> Option<Arc<MobType>> {
-    let models = horizon_client::mobs::EntityModelDocument::load(root).ok()?;
+    player_type_of(&horizon_client::mobs::EntityModelDocument::load(root).ok()?)
+}
+fn player_type_of(models: &horizon_client::mobs::EntityModelDocument) -> Option<Arc<MobType>> {
     models.model("minecraft:player#main").map(|model| {
         Arc::new(MobType {
             id: "minecraft:player".into(),

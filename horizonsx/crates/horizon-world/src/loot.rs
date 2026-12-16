@@ -464,22 +464,61 @@ fn load_dir(
     prefix: &str,
     out: &mut HashMap<String, Value>,
 ) -> io::Result<()> {
+    // The files listed first, then read and parsed on several threads (the loot tables, recipes, tags and
+    // enchantments, read one at a time, took 0.6 s of a server's start beside everything else); they join `out` in
+    // the listing's order, and the first file that fails, in that order, is the error, as before.
+    let mut files = Vec::new();
+    list_dir(dir, namespace, prefix, &mut files);
+    let values = read_json_files(&files);
+    for ((key, _), value) in files.into_iter().zip(values) {
+        out.insert(key, value?);
+    }
+    Ok(())
+}
+
+/// Every `.json` under `dir` as (`namespace:prefix/stem`, path), in the order `read_dir` lists them.
+fn list_dir(dir: &Path, namespace: &str, prefix: &str, files: &mut Vec<(String, std::path::PathBuf)>) {
     let Ok(entries) = fs::read_dir(dir) else {
-        return Ok(());
+        return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if path.is_dir() {
-            load_dir(&path, namespace, &format!("{prefix}{stem}/"), out)?;
+        let is_dir = match entry.file_type() {
+            Ok(t) if !t.is_symlink() => t.is_dir(),
+            _ => path.is_dir(),
+        };
+        if is_dir {
+            list_dir(&path, namespace, &format!("{prefix}{stem}/"), files);
         } else if path.extension().is_some_and(|e| e == "json") {
-            let value = serde_json::from_slice(&fs::read(&path)?)?;
-            out.insert(format!("{namespace}:{prefix}{stem}"), value);
+            files.push((format!("{namespace}:{prefix}{stem}"), path));
         }
     }
-    Ok(())
+}
+
+/// Each file read and parsed as JSON, on up to 8 threads, in `files`' order.
+fn read_json_files(files: &[(String, std::path::PathBuf)]) -> Vec<io::Result<Value>> {
+    let read = |path: &Path| -> io::Result<Value> { Ok(serde_json::from_slice(&fs::read(path)?)?) };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(files.len() / 64 + 1);
+    if threads <= 1 {
+        return files.iter().map(|(_, path)| read(path)).collect();
+    }
+    let slots: Vec<std::sync::OnceLock<io::Result<Value>>> = files.iter().map(|_| std::sync::OnceLock::new()).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((_, path)) = files.get(i) else { break };
+                    let _ = slots[i].set(read(path));
+                }
+            });
+        }
+    });
+    slots.into_iter().map(|slot| slot.into_inner().expect("every file read")).collect()
 }
 fn cost(v: &Value) -> (i32, i32) {
     (
@@ -1918,5 +1957,39 @@ mod recipe_result_tests {
         assert_eq!(id(r#"{"id": 7}"#), None);
         assert_eq!(id("null"), None);
         assert_eq!(id("[]"), None);
+    }
+}
+
+#[cfg(test)]
+mod parallel_read_tests {
+    use super::*;
+
+    /// The folder read one file at a time, as `load_dir` read it before.
+    fn walked(dir: &Path, namespace: &str, prefix: &str, out: &mut HashMap<String, Value>) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            if path.is_dir() {
+                walked(&path, namespace, &format!("{prefix}{stem}/"), out);
+            } else if path.extension().is_some_and(|e| e == "json") {
+                out.insert(format!("{namespace}:{prefix}{stem}"), serde_json::from_slice(&fs::read(&path).unwrap()).unwrap());
+            }
+        }
+    }
+
+    /// Runs with HORIZON_RESOURCES set to the prepared resources.
+    #[test]
+    fn parallel_read_matches_the_walk() {
+        let Some(root) = std::env::var_os("HORIZON_RESOURCES").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let data = root.join("data/minecraft");
+        for kind in ["loot_table", "recipe", "enchantment", "tags/item", "predicate", "item_modifier"] {
+            let (mut old, mut new) = (HashMap::new(), HashMap::new());
+            walked(&data.join(kind), "minecraft", "", &mut old);
+            load_dir(&data.join(kind), "minecraft", "", &mut new).unwrap();
+            assert_eq!(old, new, "{kind}");
+        }
     }
 }

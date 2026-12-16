@@ -1,6 +1,7 @@
 //! Per-state gameplay facts exported from vanilla's own block-state accessors
 //! (`gameplay-facts.json`), indexed by registry state ID.
 mod decode;
+mod snapshot;
 use crate::Result;
 use horizon_world::{
     level::{Behaviours, GameplayStateSource},
@@ -246,13 +247,27 @@ impl BlockFacts {
         registry: &BlockRegistry,
         behaviours: &Value,
     ) -> Result<(Self, Vec<GameplayProjection>)> {
-        Self::load_with_callback(root, registry, behaviours, |entries| {
+        // A current snapshot (`set_cache_dir`) instead of the 53 MB `gameplay-facts.json`; otherwise the loader,
+        // and a snapshot of what it decoded for the next start.
+        if let Some(loaded) = snapshot::read(root, registry) {
+            return Ok(loaded);
+        }
+        let loaded = Self::load_with_callback(root, registry, behaviours, |entries| {
             let mut strings = HashMap::new();
             Ok(entries
                 .iter()
                 .map(|entry| GameplayProjection::from_entry(entry, &mut strings))
-                .collect())
-        })
+                .collect::<Vec<_>>())
+        })?;
+        snapshot::write_later(root, registry, &loaded.0, &loaded.1);
+        Ok(loaded)
+    }
+
+    /// Keep a snapshot of the decoded facts in `dir` (a game folder's `.horizon-cache`), so later starts of the same
+    /// build with the same resources restore it instead of decoding `gameplay-facts.json` again. Without it the
+    /// loader never caches.
+    pub fn set_cache_dir(dir: std::path::PathBuf) {
+        snapshot::set_dir(dir);
     }
 
     pub fn load_with_behaviour_json(

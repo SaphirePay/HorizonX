@@ -3243,11 +3243,31 @@ pub fn render(
 /// Each lookup still constructs an independent part tree for the caller.
 pub struct EntityModelDocument(Value);
 
+/// The document a start parsed for its player models, kept for the game's own models, which read it next:
+/// the 2.4 MB file was parsed five times while a server started. Taken once, then let go of.
+static KEPT_DOCUMENT: std::sync::Mutex<Option<(std::path::PathBuf, Arc<EntityModelDocument>)>> = std::sync::Mutex::new(None);
+
 impl EntityModelDocument {
     pub fn load(root: &Path) -> crate::Result<Self> {
         Ok(Self(serde_json::from_slice(&fs::read(
             root.join("entity-models.json"),
         )?)?))
+    }
+
+    /// `load`, kept for one later [`Self::take_kept`] of the same root.
+    pub fn load_kept(root: &Path) -> Option<Arc<Self>> {
+        let document = Arc::new(Self::load(root).ok()?);
+        *KEPT_DOCUMENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((root.to_owned(), document.clone()));
+        Some(document)
+    }
+
+    /// The document [`Self::load_kept`] read for `root`, if any (it is let go of either way), else a new parse.
+    pub fn take_kept(root: &Path) -> Option<Arc<Self>> {
+        let kept = KEPT_DOCUMENT.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match kept {
+            Some((from, document)) if from == root => Some(document),
+            _ => Self::load(root).ok().map(Arc::new),
+        }
     }
 
     pub fn model(&self, key: &str) -> Option<Part> {

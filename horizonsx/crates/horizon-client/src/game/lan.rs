@@ -79,10 +79,13 @@ pub(super) fn reload_sync_data(
     // Kept pack dialogs count as packs: a world opened without packs after
     // a `/reload` that dropped them must read its own registries again.
     let packs = !overlay.files.is_empty() || kept.has_pack_entries();
+    // The recipe files as they are now, not a copy kept from before (`crafting::recipe_jsons`), and none kept after.
+    horizon_client::crafting::forget_recipe_jsons();
     let sync = SyncData::load(root, overlay).map(|mut sync| {
         sync.keep_registries(root, kept);
         Arc::new(sync)
     });
+    horizon_client::crafting::forget_recipe_jsons();
     *SYNC.lock().unwrap_or_else(|e| e.into_inner()) = Some((packs, sync.clone()));
     sync
 }
@@ -1564,6 +1567,9 @@ impl Game<'_> {
         host: Option<u128>,
     ) -> Result<()> {
         let sync = sync_data(&self.options.resources, &self.pack_files())?;
+        // The server's data read the recipe files through the loaders' shared copy (crafting::recipe_jsons),
+        // possibly after the resources let go of it: let go of it again, so a `/reload` reads the files anew.
+        horizon_client::crafting::forget_recipe_jsons();
         self.sync_dialog_ids(&sync);
         // The table the world plays with (`world_biomes!`): a world with
         // biome data packs sends their ids past the built-in list, as the

@@ -566,28 +566,106 @@ fn rotation_table(registry: &BlockRegistry) -> Result<Rotations, String> {
     let axis = ["x", "y", "z"].map(str::to_owned).into_iter().collect();
     let facing = DIRECTIONS.map(str::to_owned).into_iter().collect();
     let horizontal = DIRECTIONS[2..].iter().map(|s| (*s).to_owned()).collect();
-    let mut result = Vec::with_capacity(registry.len());
-    for index in 0..registry.len() {
-        let state = registry.state(BlockStateId(index as u32)).unwrap();
-        let full_axis = values.get(&(state.name.clone(), "axis".into())) == Some(&axis);
-        let directions = values.get(&(state.name.clone(), "facing".into()));
+    // One state's rotations. A state with neither property rotated, or whose rotation leaves it as it is, is its
+    // own rotation: only the others are looked up (by their full state, the registry's only key). This table took
+    // 0.17 s of a world's first opening, 214,000 lookups for 35,723 states; it is the same table, faster.
+    let rotate = |index: usize| -> Result<[BlockStateId; 6], String> {
         let mut rotated = [BlockStateId(index as u32); 6];
+        let state = registry.state(BlockStateId(index as u32)).unwrap();
+        let key = |property: &str| (state.name.clone(), property.to_owned());
+        // From the block's values, as before (a state of the block without the property gets it too).
+        let full_axis = values.get(&key("axis")) == Some(&axis);
+        let directions = values.get(&key("facing"));
+        if !full_axis && directions.is_none() {
+            return Ok(rotated);
+        }
         for (direction, name) in DIRECTIONS.iter().enumerate() {
             let mut value = state.clone();
+            let mut changed = false;
             if full_axis {
-                value.properties.insert(
-                    "axis".into(),
-                    ["y", "y", "z", "z", "x", "x"][direction].into(),
-                );
+                let to = ["y", "y", "z", "z", "x", "x"][direction];
+                changed |= value.properties.insert("axis".into(), to.into()).as_deref() != Some(to);
             }
             if directions == Some(&facing) || (direction >= 2 && directions == Some(&horizontal)) {
-                value.properties.insert("facing".into(), (*name).into());
+                changed |= value.properties.insert("facing".into(), (*name).into()).as_deref() != Some(*name);
             }
-            rotated[direction] = registry
-                .id(&value)
-                .ok_or_else(|| "incomplete rotation state registry".to_owned())?;
+            if changed {
+                rotated[direction] = registry
+                    .id(&value)
+                    .ok_or_else(|| "incomplete rotation state registry".to_owned())?;
+            }
         }
-        result.push(rotated);
+        Ok(rotated)
+    };
+    // The states in ranges over the cores, each range's rotations in order.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
+    let per = registry.len().div_ceil(threads).max(1);
+    let parts: Vec<Result<Vec<[BlockStateId; 6]>, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..registry.len())
+            .step_by(per)
+            .map(|from| {
+                let rotate = &rotate;
+                scope.spawn(move || (from..(from + per).min(registry.len())).map(rotate).collect())
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    let mut result = Vec::with_capacity(registry.len());
+    for part in parts {
+        result.extend(part?);
     }
     Ok(Arc::new(result))
+}
+
+#[cfg(test)]
+mod rotation_table_tests {
+    use super::*;
+
+    /// The table as it was built before the fast path: every state's six rotations looked up.
+    fn every_state_looked_up(registry: &BlockRegistry) -> Vec<[BlockStateId; 6]> {
+        let mut values = BTreeMap::<(String, String), BTreeSet<String>>::new();
+        for index in 0..registry.len() {
+            let state = registry.state(BlockStateId(index as u32)).unwrap();
+            for name in ["axis", "facing"] {
+                if let Some(value) = state.properties.get(name) {
+                    values.entry((state.name.clone(), name.into())).or_default().insert(value.clone());
+                }
+            }
+        }
+        let axis: BTreeSet<String> = ["x", "y", "z"].map(str::to_owned).into_iter().collect();
+        let facing: BTreeSet<String> = DIRECTIONS.map(str::to_owned).into_iter().collect();
+        let horizontal: BTreeSet<String> = DIRECTIONS[2..].iter().map(|s| (*s).to_owned()).collect();
+        (0..registry.len())
+            .map(|index| {
+                let state = registry.state(BlockStateId(index as u32)).unwrap();
+                let full_axis = values.get(&(state.name.clone(), "axis".into())) == Some(&axis);
+                let directions = values.get(&(state.name.clone(), "facing".into()));
+                let mut rotated = [BlockStateId(index as u32); 6];
+                for (direction, name) in DIRECTIONS.iter().enumerate() {
+                    let mut value = state.clone();
+                    if full_axis {
+                        value.properties.insert("axis".into(), ["y", "y", "z", "z", "x", "x"][direction].into());
+                    }
+                    if directions == Some(&facing) || (direction >= 2 && directions == Some(&horizontal)) {
+                        value.properties.insert("facing".into(), (*name).into());
+                    }
+                    rotated[direction] = registry.id(&value).expect("rotation state");
+                }
+                rotated
+            })
+            .collect()
+    }
+
+    /// Runs with HORIZON_RESOURCES set to the prepared resources.
+    #[test]
+    fn fast_rotation_table_matches_every_lookup() {
+        let Some(root) = std::env::var_os("HORIZON_RESOURCES").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let registry = crate::level::data::load_registry(&root).expect("registry");
+        let fast = rotation_table(&registry).expect("table");
+        let slow = every_state_looked_up(&registry);
+        assert_eq!(fast.len(), registry.len());
+        assert!(fast.iter().eq(slow.iter()), "rotation tables differ");
+    }
 }

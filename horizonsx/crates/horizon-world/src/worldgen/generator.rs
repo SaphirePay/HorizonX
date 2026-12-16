@@ -398,11 +398,11 @@ impl GeneratorData {
         // wait for all of it, with the chunk workers idle.
         let blocks = loading({
             let (dir, tags, fluids) = (dir.join("blocks"), block_tags.clone(), fluid_tags.clone());
-            move || super::generator_blocks::BlockBehavior::load(&dir, registry, &tags, &fluids)
+            move || boot_trace("worldgen: block tables", || super::generator_blocks::BlockBehavior::load(&dir, registry, &tags, &fluids))
         })?;
         let structures = loading({
             let (dir, tags, ov) = (dir.to_owned(), block_tags.clone(), ov.clone());
-            move || -> Result<_, GeneratorError> {
+            move || -> Result<_, GeneratorError> { boot_trace("worldgen: structure templates", || {
                 let Ok(json) = fs::read_to_string(dir.join("blocks/structure-blocks.json")) else {
                     return Ok(None);
                 };
@@ -413,15 +413,15 @@ impl GeneratorData {
                     read_optional_bundle(&dir, &ov, "processor_lists")?.unwrap_or_default(),
                     &tags,
                 ))))
-            }
+            }) }
         })?;
         let behaviours = loading({
             let root = dir.parent().map(Path::to_owned);
-            move || {
+            move || boot_trace("worldgen: behaviours", || {
                 root.filter(|root| root.join("block-behaviours.json").exists())
                     .and_then(|root| crate::level::Behaviours::load(registry, &root).ok())
                     .map(Arc::new)
-            }
+            })
         })?;
         let tag_set = |name: &str| -> Result<BTreeSet<&str>, GeneratorError> {
             Ok(block_tags
@@ -4528,4 +4528,21 @@ mod tests {
         assert_ne!(normal, surface("minecraft:amplified"));
         assert_ne!(normal, surface("minecraft:large_biomes"));
     }
+}
+
+/// Whether HORIZON_BOOT_TRACE asks for the start's step times (set, and not `0`).
+pub(crate) fn boot_trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HORIZON_BOOT_TRACE").is_some_and(|v| v != "0"))
+}
+
+/// `f`, its time in the log with HORIZON_BOOT_TRACE=1 (as the client's `boot_timed`).
+pub(crate) fn boot_trace<T>(step: &str, f: impl FnOnce() -> T) -> T {
+    if !boot_trace_on() {
+        return f();
+    }
+    let began = std::time::Instant::now();
+    let value = f();
+    eprintln!("boot: {step} {} ms", began.elapsed().as_millis());
+    value
 }

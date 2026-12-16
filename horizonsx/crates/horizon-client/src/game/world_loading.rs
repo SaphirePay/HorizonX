@@ -440,17 +440,17 @@ pub(super) fn preload_world_at(
                 .unwrap_or_default();
             let (overrides, _) =
                 worldgen_overrides_of(&world_root, &resources, &biomes, &enabled_features);
-            if let Ok(data) = horizon_client::vanillagen::shared_data_with(
+            if let Ok(data) = horizon_client::telemetry::boot_timed("preload: worldgen data", || horizon_client::vanillagen::shared_data_with(
                 &resources.join("worldgen"),
                 &overrides,
                 registry,
-            ) {
+            )) {
                 let preset = horizon_client::save::WorldGen::preset(&world_root);
-                let _ = data.prepare_decoration(preset, "minecraft:overworld");
+                let _ = horizon_client::telemetry::boot_timed("preload: decoration", || data.prepare_decoration(preset, "minecraft:overworld"));
             }
             match loot {
                 Ok(loot) => {
-                    let _ = loot.join();
+                    let _ = horizon_client::telemetry::boot_timed("preload: loot wait", || loot.join());
                 }
                 Err(_) => {
                     let _ = horizon_client::structure_blocks::loot_data(&resources, &horizon_world::loot::PackOverlay::NONE);

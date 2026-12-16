@@ -53,6 +53,18 @@ fn ingredient(v: &Value) -> Option<Ingredient> {
 
 /// Every recipe file, by recipe id (the registry's order).
 pub(super) fn recipes(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Value>) {
+    // The whole folder: read once, on several threads, and shared with the other loaders that read it all
+    // (`crafting::recipe_jsons`). It was walked one file at a time, twice, on the server's start (~0.5 s).
+    if prefix.is_empty()
+        && let Ok(all) = crate::crafting::recipe_jsons(dir)
+    {
+        for (name, json) in all.iter() {
+            if let Ok(Ok(v)) = json {
+                out.insert(format!("minecraft:{name}"), (**v).clone());
+            }
+        }
+        return;
+    }
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -86,18 +98,28 @@ pub fn update_recipes(
     sync: &SyncData,
     overlay: &horizon_world::loot::PackOverlay,
 ) -> Vec<u8> {
+    update_recipes_with(resources, &sync.tags, &|registry, name| sync.id(registry, name), overlay)
+}
+
+/// `update_recipes` from the tags and the registry ids (`SyncData::id`) alone, so it can run before the rest of
+/// `SyncData` is there.
+pub(super) fn update_recipes_with(
+    resources: &Path,
+    update_tags: &horizon_protocol::packets::configuration::UpdateTags,
+    id: &dyn Fn(&str, &str) -> Option<i32>,
+    overlay: &horizon_world::loot::PackOverlay,
+) -> Vec<u8> {
     let mut all = BTreeMap::new();
     recipes(&resources.join("data/minecraft/recipe"), "", &mut all);
     overlay_recipes(overlay, &mut all);
-    let tags: BTreeMap<&str, &[i32]> = sync
-        .tags
+    let tags: BTreeMap<&str, &[i32]> = update_tags
         .registries
         .iter()
         .filter(|r| r.registry == "minecraft:item")
         .flat_map(|r| r.tags.iter())
         .map(|t| (t.name.trim_start_matches("minecraft:"), t.ids.as_slice()))
         .collect();
-    let item = |name: &str| sync.id("minecraft:item", name).unwrap_or(0);
+    let item = |name: &str| id("minecraft:item", name).unwrap_or(0);
     let items = |i: &Ingredient| -> Vec<i32> {
         match i {
             Ingredient::Tag(t) => tags
@@ -138,9 +160,7 @@ pub fn update_recipes(
         .values()
         .filter(|r| r["type"] == "minecraft:stonecutting")
         .collect();
-    let item_stack = sync
-        .id("minecraft:slot_display", "minecraft:item_stack")
-        .unwrap_or(0);
+    let item_stack = id("minecraft:slot_display", "minecraft:item_stack").unwrap_or(0);
     w.varint(stonecutting.len() as i32);
     for r in stonecutting {
         match ingredient(&r["ingredient"]) {
@@ -166,4 +186,39 @@ pub fn update_recipes(
         w.varint(0); // nor removed
     }
     w.data
+}
+
+#[cfg(test)]
+mod shared_read_tests {
+    use super::*;
+
+    /// The folder walked one file at a time, as `recipes` read it before it used `crafting::recipe_jsons`.
+    fn walked(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Value>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                walked(&path, &format!("{prefix}{name}/"), out);
+            } else if let Some(stem) = name.strip_suffix(".json")
+                && let Ok(v) = serde_json::from_slice(&std::fs::read(&path).unwrap_or_default())
+            {
+                out.insert(format!("minecraft:{prefix}{stem}"), v);
+            }
+        }
+    }
+
+    /// The shared, parallel read gives the same recipes, so the recipe packet a joining player gets is the same
+    /// bytes. Runs with HORIZON_RESOURCES set to the prepared resources.
+    #[test]
+    fn shared_read_matches_the_walk() {
+        let Some(root) = std::env::var_os("HORIZON_RESOURCES").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let dir = root.join("data/minecraft/recipe");
+        let (mut old, mut new) = (BTreeMap::new(), BTreeMap::new());
+        walked(&dir, "", &mut old);
+        recipes(&dir, "", &mut new);
+        assert!(old.len() > 1000, "{} recipes", old.len());
+        assert_eq!(old, new);
+    }
 }
