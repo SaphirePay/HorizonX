@@ -136,9 +136,13 @@ pub fn apply(guest: &mut Guest, level: &Level) {
     });
     guest.saved_vehicle = level.root_vehicle;
     guest.recipe_book = level.recipe_book.clone();
-    guest.dimension = match level.dimension.as_str() {
-        d @ ("minecraft:the_nether" | "minecraft:the_end") => d.to_owned(),
-        _ => "minecraft:overworld".to_owned(),
+    // The level they left, by name: a plugin's world (a Multiverse world such as minecraft:spawn) as much as the
+    // three. Placing them (`lan_guest_joined`) opens it, or takes the Overworld for a name no level has. Mapped to the
+    // three here, a player who left a plugin's world came back at the same spot in the Overworld (underground).
+    guest.dimension = if level.dimension.is_empty() {
+        "minecraft:overworld".to_owned()
+    } else {
+        level.dimension.clone()
     };
     if level.ender_items.len() == 27 {
         guest.ender_items = level.ender_items.clone();
@@ -359,6 +363,24 @@ mod tests {
         g.uuid = owner;
         assert!(load_owner(&mut g, &dir, Some(&saved)));
         assert_eq!(first_item(&g), Some(("minecraft:diamond", 5)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_player_who_left_a_plugins_world_comes_back_to_it() {
+        // A Multiverse world (minecraft:spawn) is kept by name: it used to load as the Overworld, at the same spot.
+        let uuid = horizon_protocol::crypto::offline_uuid("Wanderer");
+        let dir = world("plugin-world");
+        for left in ["minecraft:spawn", "minecraft:the_nether", "minecraft:overworld"] {
+            let mut g = guest();
+            g.uuid = uuid;
+            g.dimension = left.to_owned();
+            save(&g, &dir);
+            let mut back = guest();
+            back.uuid = uuid;
+            assert!(load(&mut back, &dir));
+            assert_eq!(back.dimension, left);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
