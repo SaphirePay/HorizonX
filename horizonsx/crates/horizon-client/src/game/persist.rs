@@ -34,8 +34,9 @@ pub struct EntityMemory {
     unknown: HashMap<(i32, i32), Vec<Tag>>,
     /// Entities without a Horizon entity ID (orbs, arrows, falling blocks, crystals,
     /// the dragon): the UUID and compound they were loaded with, found again by
-    /// type and position (an entity that has moved since loading is saved afresh).
-    anon: HashMap<(String, [u64; 3]), (Vec3, Option<[i32; 4]>, Tag)>,
+    /// type and position (an entity that has moved since loading is saved afresh). Several at one position
+    /// (orbs dropped together) each keep their own, in the order they loaded.
+    anon: HashMap<(String, [u64; 3]), Vec<(Vec3, Option<[i32; 4]>, Tag)>>,
     /// UUIDs of the vehicles `restore_saved_vehicle` brought in from the
     /// player's file: their chunk copies must not spawn a second one. Cleared
     /// with the rest when a world closes.
@@ -43,6 +44,9 @@ pub struct EntityMemory {
     /// Entities a native mod kept out of the level (`native_entity_join_level`),
     /// counted so `/summon` can fail as vanilla's refused add does.
     pub(super) joins_canceled: u32,
+    /// HorizonsX: while `entity_chunks` saves, the living mobs riding each mob id (`put_mob_passengers`), built
+    /// in one pass: each saved mob scanned every mob for its riders (quadratic in the mobs).
+    riders: Option<HashMap<u32, Vec<usize>>>,
 }
 
 /// The key that marks a compound queued with the chunk loads as a fresh add
@@ -325,8 +329,7 @@ impl Game<'_> {
                 }
                 if matches!(
                     kind.as_str(),
-                    "minecraft:experience_orb"
-                        | "minecraft:arrow"
+                    "minecraft:arrow"
                         | "minecraft:fireball"
                         | "minecraft:small_fireball"
                         | "minecraft:wind_charge"
@@ -341,7 +344,9 @@ impl Game<'_> {
                 {
                     self.persist
                         .anon
-                        .insert(anon_key(&kind, at), (at, uuid, tag.clone()));
+                        .entry(anon_key(&kind, at))
+                        .or_default()
+                        .push((at, uuid, tag.clone()));
                 }
                 match kind.as_str() {
                     "minecraft:item" => {
@@ -367,10 +372,19 @@ impl Game<'_> {
                         }
                     }
                     "minecraft:experience_orb" => {
-                        for mut orb in entity_nbt::orbs_from_nbt(&tag) {
+                        for (n, mut orb) in entity_nbt::orbs_from_nbt(&tag).into_iter().enumerate() {
                             self.next_entity += 1;
                             orb.id = self.next_entity;
                             let (id, p) = (orb.id, orb.position);
+                            // HorizonsX: its UUID and compound by its own id (they were found again by position,
+                            // so orbs at one spot shared one UUID and a reload dropped all but one). The orbs one
+                            // compound splits into past the first are new entities.
+                            if n == 0 {
+                                if let Some(u) = uuid {
+                                    self.persist.uuids.insert(id, u);
+                                }
+                                self.persist.raw.insert(id, tag.clone());
+                            }
                             self.orbs.push(orb);
                             let kind = "minecraft:experience_orb";
                             if !moved
@@ -684,9 +698,12 @@ impl Game<'_> {
     /// The mobs riding entity `id` under `tag`'s `Passengers`, after the
     /// passengers it kept from loading.
     fn put_mob_passengers(&mut self, tag: &mut Tag, id: u32) {
-        let riders: Vec<usize> = (0..self.mobs.len())
-            .filter(|&j| self.mobs[j].extra.mount == Some(id) && self.mobs[j].alive())
-            .collect();
+        let riders: Vec<usize> = match &self.persist.riders {
+            Some(index) => index.get(&id).cloned().unwrap_or_default(),
+            None => (0..self.mobs.len())
+                .filter(|&j| self.mobs[j].extra.mount == Some(id) && self.mobs[j].alive())
+                .collect(),
+        };
         let riders: Vec<Tag> = riders.into_iter().map(|j| self.mob_tree_nbt(j)).collect();
         add_passengers(tag, riders);
     }
@@ -963,6 +980,7 @@ impl Game<'_> {
         self.persist
             .anon
             .get(&anon_key(kind, p))
+            .and_then(|entries| entries.first())
             .map_or((None, None), |(_, uuid, raw)| (*uuid, Some(raw)))
     }
     /// The compound an entity was loaded with (and commands have edited).
@@ -1048,12 +1066,23 @@ impl Game<'_> {
                     && !self.mobs[i].removed
             })
             .collect();
+        // Each mob's riders, in one pass (in the mobs' order, as the scan found them).
+        let mut riders: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (j, m) in self.mobs.iter().enumerate() {
+            if let Some(v) = m.extra.mount
+                && m.alive()
+            {
+                riders.entry(v).or_default().push(j);
+            }
+        }
+        self.persist.riders = Some(riders);
         for i in mobs {
             let tag = self.mob_tree_nbt(i);
             out.entry(chunk_of(self.mobs[i].position))
                 .or_default()
                 .push(tag);
         }
+        self.persist.riders = None;
         let items: Vec<usize> = (0..self.dropped.len())
             .filter(|&i| keys.contains(&chunk_of(self.dropped[i].position)))
             .collect();
@@ -1066,20 +1095,26 @@ impl Game<'_> {
                 .or_default()
                 .push(tag);
         }
-        let anon = |persist: &EntityMemory, kind: &str, at: Vec3| {
-            persist
-                .anon
-                .get(&anon_key(kind, at))
+        // The n-th entity of a type at one position takes the n-th one loaded there: two orbs dropped together
+        // keep their own UUIDs (one shared UUID made the reload drop one as a duplicate).
+        let mut taken: HashMap<(String, [u64; 3]), usize> = HashMap::new();
+        let mut anon = |persist: &EntityMemory, kind: &str, at: Vec3| {
+            let key = anon_key(kind, at);
+            let n = taken.entry(key.clone()).or_insert(0);
+            let found = persist.anon.get(&key).and_then(|entries| entries.get(*n));
+            *n += 1;
+            found
                 .map(|(_, uuid, raw)| (uuid.unwrap_or_else(random_uuid), Some(raw.clone())))
                 .unwrap_or_else(|| (random_uuid(), None))
         };
-        for o in &self.orbs {
-            if keys.contains(&chunk_of(o.position)) {
-                let (uuid, raw) = anon(&self.persist, "minecraft:experience_orb", o.position);
-                out.entry(chunk_of(o.position))
-                    .or_default()
-                    .push(with_raw(entity_nbt::orb_to_nbt(o, uuid), raw.as_ref()));
-            }
+        let saved_orbs: Vec<usize> = (0..self.orbs.len())
+            .filter(|&i| keys.contains(&chunk_of(self.orbs[i].position)))
+            .collect();
+        for i in saved_orbs {
+            let uuid = self.uuid_for(self.orbs[i].id);
+            let o = &self.orbs[i];
+            let tag = with_raw(entity_nbt::orb_to_nbt(o, uuid), self.persist.raw.get(&o.id));
+            out.entry(chunk_of(o.position)).or_default().push(tag);
         }
         for p in &self.creatures.projectiles {
             if !keys.contains(&chunk_of(p.position)) || !entity_nbt::saved_with_chunk(p) {
@@ -1369,9 +1404,10 @@ impl Game<'_> {
                 !leaves || !gone(p.position)
             });
             self.falling.retain(|f| !gone(f.position));
-            self.persist
-                .anon
-                .retain(|_, (at, _, _)| !keys.contains(&chunk_of(*at)));
+            self.persist.anon.retain(|_, entries| {
+                entries.retain(|(at, _, _)| !keys.contains(&chunk_of(*at)));
+                !entries.is_empty()
+            });
             for id in removed {
                 self.persist.uuids.remove(&id);
                 self.persist.raw.remove(&id);
@@ -1408,6 +1444,7 @@ impl Game<'_> {
             .chain(self.item_frames.iter().map(|e| e.id))
             .chain(self.paintings.iter().map(|e| e.id))
             .chain(self.others.iter().map(|e| e.id))
+            .chain(self.orbs.iter().map(|e| e.id))
             .collect();
         self.persist.uuids.retain(|id, _| alive.contains(id));
         self.persist.raw.retain(|id, _| alive.contains(id));

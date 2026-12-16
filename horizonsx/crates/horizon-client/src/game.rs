@@ -7646,7 +7646,8 @@ impl Game<'_> {
             self.world.weather.tick_levels();
             self.tick_weather_effects();
         }
-        self.autosaving = self.ticks.is_multiple_of(6000);
+        // `save-off` skips the periodic save (`dedicated::saving_off`).
+        self.autosaving = self.ticks.is_multiple_of(6000) && !dedicated::saving_off();
         if let Some(serving) = &self.serving {
             serving.set_saving(self.autosaving);
         }
@@ -16388,6 +16389,11 @@ impl Game<'_> {
             })
         {
             log::warn!("Horizon: failed to save unloaded chunks: {e}");
+        }
+        // HorizonsX: their inhabited times went into their saves above (`InhabitedTime`) and come back with them
+        // (`register_chunk_ticks`); kept here, the map grew with every chunk a player ever stood near.
+        for chunk in unloaded {
+            self.world.inhabited.remove(&(chunk.x, chunk.z));
         }
     }
     pub(super) fn update_world(&mut self) {

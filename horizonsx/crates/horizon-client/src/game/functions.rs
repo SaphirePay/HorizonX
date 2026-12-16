@@ -297,13 +297,15 @@ impl Game<'_> {
         if events.is_empty() && !self.schedule_path().exists() {
             return;
         }
-        let _ = save::write_dat(
+        if let Err(e) = save::write_dat(
             &self.schedule_path(),
             Tag::compound([
                 ("data", Tag::compound([("events", Tag::List(list))])),
                 ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
             ]),
-        );
+        ) {
+            log::error!("Could not save data scheduled_events: {e}");
+        }
     }
 
     // ---- ticking -----------------------------------------------------------------

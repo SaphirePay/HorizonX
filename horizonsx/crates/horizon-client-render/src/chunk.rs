@@ -507,6 +507,9 @@ pub struct Chunk {
     /// Finished from a proto chunk just now, in any kind of world, not read
     /// from a save (`ChunkEvent.Load`'s `isNewChunk`).
     pub generated: bool,
+    /// HorizonsX: its generation or decoration failed: shown this session but never saved, so it is
+    /// generated again the next time it loads instead of staying a hole (or bare terrain) for good.
+    pub generation_failed: bool,
     /// Block entities read from a save, moved into the world on arrival.
     pub block_entities: Vec<((i32, i32, i32), block_entity::BlockEntity)>,
     /// `CustomName` of the container block entities (shown as the screen title).
@@ -545,6 +548,7 @@ impl Chunk {
             light_loaded: false,
             fresh: false,
             generated: false,
+            generation_failed: false,
             block_entities: Vec::new(),
             block_names: Vec::new(),
             structure_refs: Vec::new(),

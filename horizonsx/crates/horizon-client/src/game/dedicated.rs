@@ -163,6 +163,13 @@ pub(super) fn world_dir() -> Option<PathBuf> {
 }
 /// usercache.json (Services.nameToIdCache): used by the server thread only.
 static USER_CACHE: Mutex<Option<UserCache>> = Mutex::new(None);
+/// `save-off` (every level's `noSave`): the periodic autosave and the save on pausing are skipped; `save-all`
+/// and stopping still save. One for the process: region games tick their own autosave.
+static SAVING_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether `save-off` holds (`SAVING_OFF`).
+pub(super) fn saving_off() -> bool {
+    SAVING_OFF.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// PlayerList.placeNewPlayer: a player who joined is cached (and the file saved).
 pub(super) fn player_joined(id: u128, name: &str) {
@@ -944,10 +951,22 @@ impl Game<'_> {
             horizon_client::telemetry::boot_timed("sync data", || sync.adopt(&self.pack_files()));
         }
         if let Err(e) = horizon_client::telemetry::boot_timed("network host", || self.lan_host(settings, net, config, None)) {
-            log("WARN", "**** FAILED TO BIND TO PORT!");
-            log("WARN", &format!("The exception was: {e}"));
-            log("WARN", "Perhaps a server is already running on that port?");
-            return Ok(());
+            // DedicatedServer.initServer: only a port that cannot be bound is reported as one; either way the
+            // start fails (MinecraftServer.runServer's "Failed to initialize server"), not a clean stop.
+            let binding = e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::PermissionDenied
+                )
+            });
+            if binding {
+                log("WARN", "**** FAILED TO BIND TO PORT!");
+                log("WARN", &format!("The exception was: {e}"));
+                log("WARN", "Perhaps a server is already running on that port?");
+            } else {
+                log("ERROR", &format!("Failed to start the server: {e}"));
+            }
+            return Err(format!("Failed to initialize server: {e}").into());
         }
         self.sync_ops(&lists);
         let anticheat = horizon_client::telemetry::boot_timed("anticheat", load_anticheat);
@@ -1087,11 +1106,10 @@ impl Game<'_> {
                         props.pause_when_empty_seconds
                     ),
                 );
-                self.save_game()?;
-            }
-            if !paused && !state.autosave {
-                // `save-off`: the periodic save inside the tick is skipped.
-                self.ticks = self.ticks.max(1);
+                // MinecraftServer.autoSave: nothing is written while `save-off` holds.
+                if state.autosave {
+                    self.save_game()?;
+                }
             }
             // MinecraftServer.tickServer: while paused only the connections run.
             match &mut state.report {
@@ -1406,6 +1424,7 @@ impl Game<'_> {
             "save-off" => {
                 if state.autosave {
                     state.autosave = false;
+                    SAVING_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
                     self.console_reply(Text::translate("commands.save.disabled", &[]));
                 } else {
                     self.console_reply(Text::translate("commands.save.alreadyOff", &[]));
@@ -1416,6 +1435,7 @@ impl Game<'_> {
                     self.console_reply(Text::translate("commands.save.alreadyOn", &[]));
                 } else {
                     state.autosave = true;
+                    SAVING_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
                     self.console_reply(Text::translate("commands.save.enabled", &[]));
                 }
             }

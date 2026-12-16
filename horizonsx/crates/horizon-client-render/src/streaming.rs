@@ -1225,6 +1225,12 @@ impl Streaming {
         // not give it back.
         if !self.ranges().chunk_kept(key.0, key.1, self.decorates) {
             if chunk.fresh {
+                // HorizonsX: a column never visited again stayed here for good; past this many the oldest
+                // knowledge goes (such a column then loads as a saved one, not a new one).
+                const DROPPED_NEW_MAX: usize = 65_536;
+                if self.dropped_new.len() >= DROPPED_NEW_MAX {
+                    self.dropped_new.clear();
+                }
                 self.dropped_new.insert(key);
                 self.saves.save_finished(chunk);
             }
@@ -2069,7 +2075,13 @@ impl Streaming {
                 Some(Done::Saved(protos)) => self.receive_saved(protos),
                 Some(other) => self.deferred.push(other),
                 None => {
-                    log::warn!("Horizon: chunk generation did not finish before saving");
+                    log::error!(
+                        "Horizon: chunk generation did not finish within 30 s of saving: {} decorations, {} columns \
+                         and {} saves still out are not in this save",
+                        self.decorating,
+                        self.finishing.len(),
+                        self.saving
+                    );
                     break;
                 }
             }

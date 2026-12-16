@@ -174,10 +174,10 @@ pub fn save(guest: &Guest, world: &Path) {
     };
     store(guest, &mut level, None);
     let file = path(world, guest.uuid);
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    // PlayerDataStorage.save: a failure is logged ("Failed to save player data for {}").
+    if let Err(e) = write_dat(&file, level.player_tag()) {
+        log::warn!("Failed to save player data for {}: {e}", guest.name);
     }
-    let _ = write_dat(&file, level.player_tag());
 }
 
 /// Put a guest's state in `level`'s player fields; `vehicle` is the

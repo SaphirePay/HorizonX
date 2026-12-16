@@ -67,6 +67,8 @@ pub struct VanillaTerrain {
     created: std::time::Instant,
     /// A superflat generator (`FlatLevelSource`).
     flat: bool,
+    /// HorizonsX: chunks whose decoration failed: never saved (`finish` marks them `generation_failed`).
+    decoration_failed: std::sync::Mutex<std::collections::HashSet<(i32, i32)>>,
 }
 /// A proto chunk, or the position of one whose generation failed.
 enum VanillaProto {
@@ -319,6 +321,7 @@ impl VanillaTerrain {
             last_proto: std::sync::atomic::AtomicU64::new(0),
             created: std::time::Instant::now(),
             flat: false,
+            decoration_failed: Default::default(),
         })
     }
     /// The column the dimension's chunks hold (its build range's).
@@ -780,6 +783,8 @@ impl ChunkGenerator for VanillaTerrain {
         }
     }
     fn proto(&self, worker: &mut GeneratorWorker, x: i32, z: i32) -> Proto {
+        // A new attempt: an earlier failed decoration of this chunk no longer holds.
+        self.decoration_failed.lock().unwrap_or_else(|e| e.into_inner()).remove(&(x, z));
         self.last_proto.store(
             self.elapsed_ms().max(1),
             std::sync::atomic::Ordering::Relaxed,
@@ -875,7 +880,13 @@ impl ChunkGenerator for VanillaTerrain {
                 Err(_) => unreachable!(),
             };
             if let Err(e) = worker.decorate(&mut array) {
-                log::warn!("Horizon: decorating chunk failed: {e}");
+                // The centre chunk's features are the ones placed: it is kept out of the saves.
+                let at = array[4].position();
+                log::error!("Horizon: decorating chunk {} {} failed: {e}; it will not be saved", at.x, at.z);
+                self.decoration_failed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((at.x, at.z));
             }
             for (slot, chunk) in region.iter_mut().zip(array) {
                 *slot = Box::new(VanillaProto::Ready(Box::new(chunk)));
@@ -917,6 +928,10 @@ impl ChunkGenerator for VanillaTerrain {
         let Some(VanillaProto::Ready(chunk)) = proto.downcast_ref::<VanillaProto>() else {
             return None;
         };
+        let at = chunk.position();
+        if self.decoration_failed.lock().unwrap_or_else(|e| e.into_inner()).contains(&(at.x, at.z)) {
+            return None;
+        }
         let block_entities = chunk
             .block_entities
             .iter()
@@ -1024,8 +1039,15 @@ impl ChunkGenerator for VanillaTerrain {
         let proto = proto.downcast::<VanillaProto>().expect("vanilla proto");
         let mut chunk = match *proto {
             VanillaProto::Ready(c) => c,
-            VanillaProto::Failed(x, z) => return Chunk::with_layout(x, z, self.layout()),
+            VanillaProto::Failed(x, z) => {
+                // HorizonsX: air for now, never saved: the column is generated again when it next loads.
+                let mut chunk = Chunk::with_layout(x, z, self.layout());
+                chunk.generation_failed = true;
+                return chunk;
+            }
         };
+        let at = chunk.position();
+        let failed = self.decoration_failed.lock().unwrap_or_else(|e| e.into_inner()).contains(&(at.x, at.z));
         let mut out = self.column(&chunk);
         let (block_entities, rolled_loot) =
             crate::structure_blocks::block_entities(&chunk, self.loot.as_deref());
@@ -1074,6 +1096,7 @@ impl ChunkGenerator for VanillaTerrain {
             Arc::make_mut(s).compact();
         }
         out.fresh = true;
+        out.generation_failed = failed;
         out
     }
 }

@@ -1518,8 +1518,9 @@ pub fn encode_with(
         {
             s.insert("starts".into(), Tag::Compound(starts));
         }
-        map.entry("PostProcessing".into())
-            .or_insert_with(|| Tag::List(vec![Tag::List(Vec::new()); shape.section_count()]));
+        // The chunk's own marks still to apply (`LevelChunk.postProcessing`): a chunk saved before they ran
+        // keeps them, one whose marks have run saves none (they were once the ones it loaded with, for good).
+        map.insert("PostProcessing".into(), postprocessing_tag(&chunk.postprocess, shape));
     }
     if let Some(t) = tables {
         put(&mut root, "Heightmaps", heightmaps(chunk, t, shape));
@@ -1556,6 +1557,17 @@ const GENERATED_KEYS: [&str; 14] = [
 /// `ChunkExtras.root` is not kept: `structures` with no `starts` (its `References` are read into
 /// `Chunk::structure_refs`), and `PostProcessing` with every list empty (read into `Chunk::postprocess`). Kept
 /// as a tree, they were about 3.5 kB a column (370 MB with 600 players spread out).
+/// `postProcessing` as saved: one list per section of packed section offsets.
+fn postprocessing_tag(marks: &[[i32; 3]], shape: LevelShape) -> Tag {
+    let mut lists = vec![Vec::new(); shape.section_count()];
+    for &[x, y, z] in marks {
+        let section = usize::try_from((y - shape.min_y) >> 4).ok();
+        if let Some(list) = section.and_then(|s| lists.get_mut(s)) {
+            list.push(Tag::Short(((x & 15) | (y & 15) << 4 | (z & 15) << 8) as i16));
+        }
+    }
+    Tag::List(lists.into_iter().map(Tag::List).collect())
+}
 fn rebuilt_on_save(key: &str, value: &Tag) -> bool {
     match key {
         "structures" => {
@@ -1574,10 +1586,8 @@ fn rebuilt_on_save(key: &str, value: &Tag) -> bool {
                 k == "starts" || k == "References"
             }))
         }
-        "PostProcessing" => match value {
-            Tag::List(lists) => lists.iter().all(|l| matches!(l, Tag::List(l) if l.is_empty())),
-            _ => false,
-        },
+        // Always written from `Chunk::postprocess`, which the load read them into.
+        "PostProcessing" => matches!(value, Tag::List(_)),
         _ => false,
     }
 }
@@ -1597,7 +1607,31 @@ pub fn decode_with(
     if text(root.tag.get("Status")).is_some_and(|s| s != "minecraft:full" && s != "full") {
         return None;
     }
-    decode_column(root, registry, biomes, tables, layout)
+    let mut column = decode_column(root, registry, biomes, tables, layout)?;
+    // SerializableChunkData.read: a full chunk's marks too (run by postProcessGeneration as it becomes full).
+    read_postprocessing(root, &mut column);
+    Some(column)
+}
+/// The saved `PostProcessing` marks into `column.postprocess`, as world positions.
+fn read_postprocessing(root: &NamedTag, column: &mut Chunk) {
+    let base = number(root.tag.get("yPos")).map_or(column.min_y(), |y| y as i32 * 16);
+    if let Some(Tag::List(sections)) = root.tag.get("PostProcessing") {
+        for (si, marks) in sections.iter().enumerate() {
+            let Tag::List(marks) = marks else {
+                continue;
+            };
+            for mark in marks {
+                if let Tag::Short(p) = mark {
+                    let p = i32::from(*p);
+                    column.postprocess.push([
+                        column.x * 16 + (p & 15),
+                        base + si as i32 * 16 + ((p >> 4) & 15),
+                        column.z * 16 + ((p >> 8) & 15),
+                    ]);
+                }
+            }
+        }
+    }
 }
 /// `decode_with` whatever the chunk's status, into a chunk of `layout`
 /// (sections outside it are left out).
@@ -1807,24 +1841,7 @@ pub fn decode_proto(
     }
     let mut column = decode_column(root, registry, biomes, tables, layout)?;
     column.block_entities.clear();
-    let base = number(root.tag.get("yPos")).map_or(column.min_y(), |y| y as i32 * 16);
-    if let Some(Tag::List(sections)) = root.tag.get("PostProcessing") {
-        for (si, marks) in sections.iter().enumerate() {
-            let Tag::List(marks) = marks else {
-                continue;
-            };
-            for mark in marks {
-                if let Tag::Short(p) = mark {
-                    let p = i32::from(*p);
-                    column.postprocess.push([
-                        column.x * 16 + (p & 15),
-                        base + si as i32 * 16 + ((p >> 4) & 15),
-                        column.z * 16 + ((p >> 8) & 15),
-                    ]);
-                }
-            }
-        }
-    }
+    read_postprocessing(root, &mut column);
     let list = |key: &str| match root.tag.get(key) {
         Some(Tag::List(list)) => list.clone(),
         _ => Vec::new(),
@@ -2003,10 +2020,12 @@ fn cached_region(
         }
         other => other,
     };
+    // Only a region that is not there reads as empty: one that cannot be opened is an error (`read_record`
+    // reports it; an entity record then stays as it is on disk, `load_entities`), not cached.
     let region = match region {
         Ok(r) => Some(Arc::new(Mutex::new(r))),
-        Err(_) if !create => None,
-        Err(e) => return Err(e.into()),
+        Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", path.display()).into()),
     };
     cache.regions.insert(key, (region.clone(), now));
     Ok(region)
@@ -2126,6 +2145,14 @@ fn share_out<R: Send>(
     done.into_iter().map(|(_, r)| r).collect()
 }
 
+/// The chunks a save writes: not one whose generation failed (`Chunk::generation_failed`), which would
+/// stay a hole of air, or bare terrain, for good instead of being generated again.
+fn savable(chunks: &[Arc<Chunk>]) -> std::borrow::Cow<'_, [Arc<Chunk>]> {
+    if chunks.iter().all(|c| !c.generation_failed) {
+        return std::borrow::Cow::Borrowed(chunks);
+    }
+    std::borrow::Cow::Owned(chunks.iter().filter(|c| !c.generation_failed).cloned().collect())
+}
 fn region_path(root: &Path, folder: &str, rx: i32, rz: i32) -> PathBuf {
     root.join(format!("{folder}/r.{rx}.{rz}.mca"))
 }
@@ -2278,6 +2305,9 @@ pub struct SaveDir {
     /// Saved chunks decoded for far terrain, shared by its sampling threads
     /// (`lod_surfaces_shared`), oldest first.
     lod_decoded: Mutex<LodDecoded>,
+    /// Chunks whose entity record could not be read this session: their record stays on disk as it is
+    /// (a save would write the empty list the failed read gave, which deletes the entities saved there).
+    unreadable_entities: Mutex<HashSet<(i32, i32)>>,
 }
 fn is_forced_ticket(ticket: &Tag) -> bool {
     matches!(ticket.get("type"), Some(Tag::String(t)) if *t == JavaString::from("minecraft:forced"))
@@ -2317,6 +2347,7 @@ impl SaveDir {
             shape,
             lod_regions: Default::default(),
             lod_decoded: Default::default(),
+            unreadable_entities: Default::default(),
         }
     }
     /// 26.3's TicketStorage: persistent tickets live in each dimension's
@@ -2470,27 +2501,31 @@ impl SaveDir {
         }
     }
     fn read_record(&self, folder: &str, x: i32, z: i32) -> Option<NamedTag> {
-        let pending = self
-            .pending
-            .lock()
-            .ok()?
-            .get(&(Folder::of(folder), x, z))
-            .map(|(_, r)| r.clone());
-        if let Some(record) = pending {
-            return record.tag().map(|t| (*t).clone());
-        }
-        let cache = match Folder::of(folder) {
-            Folder::Region => &self.regions,
-            Folder::Entities => &self.entity_regions,
-            Folder::Poi => &self.poi_regions,
-        };
-        match read_region_record(&self.root, cache, folder, x, z) {
+        match self.read_record_checked(folder, x, z) {
             Ok(record) => record,
             Err(e) => {
                 crate::chunk_io::report_load_failure(&self.root, x, z, &e);
                 None
             }
         }
+    }
+    /// `read_record`, telling a record that could not be read from one that is not there.
+    fn read_record_checked(&self, folder: &str, x: i32, z: i32) -> Result<Option<NamedTag>> {
+        let pending = self
+            .pending
+            .lock()
+            .map_err(|_| "pending writes poisoned")?
+            .get(&(Folder::of(folder), x, z))
+            .map(|(_, r)| r.clone());
+        if let Some(record) = pending {
+            return Ok(record.tag().map(|t| (*t).clone()));
+        }
+        let cache = match Folder::of(folder) {
+            Folder::Region => &self.regions,
+            Folder::Entities => &self.entity_regions,
+            Folder::Poi => &self.poi_regions,
+        };
+        read_region_record(&self.root, cache, folder, x, z)
     }
     pub fn load(&self, x: i32, z: i32, registry: &BlockRegistry, biomes: &Biomes) -> Option<Chunk> {
         let root = self.read_record("region", x, z)?;
@@ -2575,12 +2610,25 @@ impl SaveDir {
     }
     /// Entities saved for a chunk (`entities/`; older chunks may still keep
     /// them in the chunk's own `entities` list).
+    /// The entities saved in chunk `x z`. A record that cannot be read gives none, and the chunk's record is
+    /// then left as it is on disk by every save this session (`write_entities`).
     pub fn load_entities(&self, x: i32, z: i32) -> Vec<Tag> {
         let mut out = Vec::new();
-        if let Some(root) = self.read_record("entities", x, z)
-            && let Some(Tag::List(list)) = root.tag.get("Entities")
-        {
-            out.extend(list.iter().cloned());
+        let mut unreadable = self.unreadable_entities.lock().unwrap_or_else(|e| e.into_inner());
+        match self.read_record_checked("entities", x, z) {
+            Ok(record) => {
+                unreadable.remove(&(x, z));
+                if let Some(root) = record
+                    && let Some(Tag::List(list)) = root.tag.get("Entities")
+                {
+                    out.extend(list.iter().cloned());
+                }
+            }
+            Err(e) => {
+                log::error!("Failed to read the entities of chunk {x},{z}: {e}; its saved entities are left as they are");
+                crate::chunk_io::report_load_failure(&self.root, x, z, &e);
+                unreadable.insert((x, z));
+            }
         }
         out
     }
@@ -2755,6 +2803,8 @@ impl SaveDir {
         biomes: &Biomes,
     ) -> Result<usize> {
         let tables = self.tables.get().map(|t| &**t);
+        let kept = savable(chunks);
+        let chunks = &kept[..];
         let records = chunks
             .iter()
             .map(|c| {
@@ -2795,6 +2845,8 @@ impl SaveDir {
             tables: self.tables.get().cloned(),
             shape: self.shape,
         });
+        let kept = savable(chunks);
+        let chunks = &kept[..];
         let records = chunks
             .iter()
             .map(|c| ((c.x, c.z), Record::Chunk(c.clone(), encoding.clone())))
@@ -2812,8 +2864,10 @@ impl SaveDir {
         self.write_entities(chunks, false)
     }
     fn write_entities(&self, chunks: Vec<((i32, i32), Vec<Tag>)>, wait: bool) -> Result<()> {
+        let unreadable = self.unreadable_entities.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let records = chunks
             .into_iter()
+            .filter(|(key, _)| !unreadable.contains(key))
             .map(|((x, z), entities)| {
                 let tag = (!entities.is_empty()).then(|| NamedTag {
                     name: "".into(),
@@ -5009,6 +5063,34 @@ mod tests {
     }
 
     #[test]
+    fn a_chunk_whose_generation_failed_is_never_saved() {
+        let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let assets = crate::assets::Assets::load(&root).expect("assets");
+        let biomes = Arc::new(Biomes::load(&root).expect("biomes"));
+        let stone = assets.registry.default_state("minecraft:stone").unwrap().0;
+        let dir = std::env::temp_dir().join(format!("horizon-failed-gen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let save = SaveDir::new(dir.clone(), LevelShape::OVERWORLD);
+        let _ = save.tables.set(Arc::new(SaveTables::new(&assets)));
+        let mut good = Chunk::empty(0, 0);
+        good.set(1, 64, 1, stone);
+        let mut failed = Chunk::empty(1, 0);
+        failed.generation_failed = true;
+        save.save_later(&[Arc::new(good.clone()), Arc::new(failed.clone())], assets.registry, &biomes)
+            .unwrap();
+        save.save(&[Arc::new(failed)], assets.registry, &biomes).unwrap();
+        save.flush().unwrap();
+        let reopened = SaveDir::new(dir.clone(), LevelShape::OVERWORLD);
+        assert!(reopened.read_record("region", 0, 0).is_some(), "the good chunk is saved");
+        assert!(reopened.read_record("region", 1, 0).is_none(), "the failed chunk was saved");
+        drop((reopened, save));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn saved_poi_records_keep_their_claims() {
         let record = |pos: [i32; 3], kind: &str, tickets: Option<i32>| {
             let mut r = vec![("pos", Tag::IntArray(pos.to_vec())), ("type", string(kind))];
@@ -5174,6 +5256,34 @@ mod tests {
         assert_eq!(short.sections.len(), SECTIONS);
         assert_eq!(short.get(0, 2000, 0), 0);
         assert_eq!(short.get(0, -64, 0), stone.0);
+    }
+
+    #[test]
+    fn a_full_chunk_saves_the_post_processing_it_still_has() {
+        let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let assets = crate::assets::Assets::load(&root).expect("assets");
+        let biomes = Biomes::load(&root).expect("biomes");
+        let tables = SaveTables::new(&assets);
+        let marks = |saved: &NamedTag| -> Vec<[i32; 3]> {
+            decode_with(saved, assets.registry, &biomes, Some(&tables), ColumnLayout::VANILLA)
+                .expect("decodes")
+                .postprocess
+        };
+        // A new chunk saved before its marks ran keeps them.
+        let mut chunk = Chunk::empty(2, -1);
+        chunk.postprocess = vec![[37, 63, -9], [33, -60, -16]];
+        let saved = encode_with(&chunk, assets.registry, &biomes, Some(&tables), LevelShape::OVERWORLD);
+        let mut loaded = marks(&saved);
+        loaded.sort_unstable();
+        assert_eq!(loaded, vec![[33, -60, -16], [37, 63, -9]]);
+        // Loaded with them and run, it saves none (not the marks it loaded with).
+        let mut chunk = decode_with(&saved, assets.registry, &biomes, Some(&tables), ColumnLayout::VANILLA).unwrap();
+        chunk.postprocess.clear();
+        let saved = encode_with(&chunk, assets.registry, &biomes, Some(&tables), LevelShape::OVERWORLD);
+        assert!(marks(&saved).is_empty());
     }
 
     #[test]
@@ -5749,6 +5859,35 @@ mod tests {
                 .is_empty()
         );
         drop((reopened, save, lock));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unreadable_entity_record_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("horizon-save-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let entity = Tag::compound([("version", Tag::Int(7))]);
+        let save = super::SaveDir::new(dir.clone(), LevelShape::OVERWORLD);
+        save.save_entities(vec![((3, 4), vec![entity.clone()])]).unwrap();
+        drop(save);
+        // Break the record: its compression byte (after the 4-byte length at its sector) becomes unknown.
+        let path = dir.join("entities/r.0.0.mca");
+        let mut bytes = std::fs::read(&path).unwrap();
+        let slot = 4 * (3 + 4 * 32);
+        let sector = (u32::from(bytes[slot]) << 16 | u32::from(bytes[slot + 1]) << 8 | u32::from(bytes[slot + 2])) as usize;
+        bytes[sector * 4096 + 4] = 99;
+        std::fs::write(&path, &bytes).unwrap();
+        let save = super::SaveDir::new(dir.clone(), LevelShape::OVERWORLD);
+        assert!(save.load_entities(3, 4).is_empty());
+        // The autosave of the resident chunk, with the empty list the failed read gave.
+        save.save_entities(vec![((3, 4), vec![])]).unwrap();
+        save.flush().unwrap();
+        drop(save);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the unreadable record was written over");
+        // Repaired, it reads again.
+        bytes[sector * 4096 + 4] = 2;
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(super::SaveDir::new(dir.clone(), LevelShape::OVERWORLD).load_entities(3, 4), vec![entity]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
