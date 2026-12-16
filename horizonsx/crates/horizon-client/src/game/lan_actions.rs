@@ -1695,6 +1695,21 @@ impl Game<'_> {
                         }
                         if !g.block_action_restricted(pos) {
                             let _ = g.attack_block(pos);
+                            // handleBlockBreakAction's "insta mine": a START whose progress is
+                            // already 1 breaks the block here, in the packet's own turn, so its
+                            // block update goes out with the tick's ack. Left to the next tick,
+                            // the ack came first and the client put the block back until the
+                            // update arrived (a torch or flower to break twice), and the drop
+                            // was sent a tick into its fall.
+                            let state = g.world.block(pos[0], pos[1], pos[2]);
+                            if !g.res.facts().is_air(state)
+                                && g.res.items().can_destroy_block(g.held(), false)
+                                && g.destroy_progress(pos) >= 1.0
+                            {
+                                g.mining = None;
+                                let _ = g.break_block(pos);
+                                return true;
+                            }
                             g.mining = Some(Mining {
                                 pos,
                                 progress: 0.0,
@@ -4788,11 +4803,24 @@ fn dig_ticks(server_ticks: u64) -> u64 {
             .is_none_or(|value| value.trim() != "false");
         ON.store(on, Ordering::Relaxed);
     }
-    if ON.load(Ordering::Relaxed) {
-        start_ticks + (elapsed.as_millis() / 50) as u64
-    } else {
-        server_ticks
+    if !ON.load(Ordering::Relaxed) {
+        return server_ticks;
     }
+    // Paper reads the real-time tick once a tick (ServerPlayerGameMode.tick's `gameTicks =
+    // getLagCompensationTick()`), so every packet of one tick sees the same clock. Read at each
+    // packet, a START and its STOP one client tick later could fall in the same 50 ms and count
+    // 0 ticks: a quick dig (sand with a shovel) went to the delayed destroy, its ack ahead of its
+    // break, and the client put the block back for a tick. It moves on at least a tick a tick.
+    static LAST: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = start_ticks + (elapsed.as_millis() / 50) as u64;
+    let value = match *last {
+        Some((at, value)) if at == server_ticks => value,
+        Some((at, value)) if at < server_ticks => now.max(value + (server_ticks - at)),
+        _ => now,
+    };
+    *last = Some((server_ticks, value));
+    value
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
