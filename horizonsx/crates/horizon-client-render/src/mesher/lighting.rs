@@ -33,9 +33,6 @@ pub(super) fn step(p: [i32; 3], face: D) -> [i32; 3] {
     let n = normal(face);
     [p[0] + n[0], p[1] + n[1], p[2] + n[2]]
 }
-fn state<'a>(pad: &Padded, info: &'a [Info], p: [i32; 3]) -> &'a Info {
-    &info[pad.blocks[pi(p[0], p[1], p[2])] as usize]
-}
 /// `LightCoordsUtil.getLightCoords`: light at `p` as seen through `state`
 /// (block level << 4 | sky level << 20).
 pub(super) fn coords(pad: &Padded, state: &Info, p: [i32; 3]) -> u32 {
@@ -309,24 +306,44 @@ pub(super) fn ambient_occlusion(
     pos: [i32; 3],
     positions: &[[f32; 3]; 4],
     face: D,
+    unit_cube: bool,
 ) -> ([f32; 4], [u32; 4]) {
-    let shape = shape(positions, face, own.full);
-    let base = if shape.cubic { step(pos, face) } else { pos };
+    // An exact unit cube covers the full face. Only partial faces
+    // consult bounds when weighting the four corner samples.
+    let shape = if unit_cube {
+        Shape {
+            bounds: [0.0; 12],
+            cubic: true,
+            partial: false,
+        }
+    } else {
+        shape(positions, face, own.full)
+    };
+    // Every sample stays in the two-cell border. Translate to the
+    // padded array once, then move along its axes with fixed strides.
+    const STRIDE: isize = super::P as isize;
+    const DELTA: [isize; 6] = [-STRIDE * STRIDE, STRIDE * STRIDE, -STRIDE, STRIDE, -1, 1];
+    let cell = pi(pos[0], pos[1], pos[2]);
+    let forward = DELTA[face as usize];
+    let next = cell.wrapping_add_signed(forward);
+    let base = if shape.cubic { next } else { cell };
     let adjacency = &ADJACENCY[face as usize];
-    let corner = |i: usize| step(base, adjacency.corners[i]);
-    let sample = |p: [i32; 3]| {
-        let s = state(pad, info, p);
-        (coords(pad, s, p), s.shade)
+    let offsets = adjacency.corners.map(|d| DELTA[d as usize]);
+    let corner = |i: usize| base.wrapping_add_signed(offsets[i]);
+    let state = |i: usize| &info[pad.blocks[i] as usize];
+    let sample = |i: usize| {
+        let s = state(i);
+        (packed_coords(s, pad.light[i]), s.shade)
     };
     let (light0, shade0) = sample(corner(0));
     let (light1, shade1) = sample(corner(1));
     let (light2, shade2) = sample(corner(2));
     let (light3, shade3) = sample(corner(3));
-    let permeable = |i: usize| state(pad, info, step(corner(i), face)).permeable;
+    let permeable = |i: usize| state(corner(i).wrapping_add_signed(forward)).permeable;
     let (p0, p1, p2, p3) = (permeable(0), permeable(1), permeable(2), permeable(3));
     let diagonal = |a: usize, b: usize, open: bool| {
         if open {
-            sample(step(corner(a), adjacency.corners[b]))
+            sample(corner(a).wrapping_add_signed(offsets[b]))
         } else {
             (light0, shade0)
         }
@@ -335,15 +352,14 @@ pub(super) fn ambient_occlusion(
     let (light03, shade03) = diagonal(0, 3, p3 || p0);
     let (light12, shade12) = diagonal(1, 2, p2 || p1);
     let (light13, shade13) = diagonal(1, 3, p3 || p1);
-    let next = step(pos, face);
-    let next_state = state(pad, info, next);
+    let next_state = state(next);
     let light_center = if shape.cubic || !next_state.solid {
-        coords(pad, next_state, next)
+        packed_coords(next_state, pad.light[next])
     } else {
-        coords(pad, own, pos)
+        packed_coords(own, pad.light[cell])
     };
     let shade_center = if shape.cubic {
-        state(pad, info, base).shade
+        next_state.shade
     } else {
         own.shade
     };

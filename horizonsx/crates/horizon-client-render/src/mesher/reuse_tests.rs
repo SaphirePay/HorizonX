@@ -45,6 +45,106 @@ fn padded_reuse_resets_missing_neighbors_and_matches_chunk_reads_across_layouts(
     }
 }
 
+#[test]
+fn padded_rows_preserve_light_nibbles_and_compressed_edges() {
+    use crate::chunk::{Light, index};
+    let mut center = Chunk::empty(0, 0);
+    let mut neighbor = Chunk::empty(-1, 0);
+    // Each pair has two different nibble values. Cover the upper and
+    // lower border, the real west neighbour and the missing east one.
+    let sample = |i: usize| ((i * 7 + (i >> 4)) & 15) as u8;
+    for (si, section) in center.sections.iter_mut().take(3).enumerate() {
+        let section = Arc::make_mut(section);
+        section.light = Light::packed(Box::new(std::array::from_fn(|i| {
+            if si == 1 {
+                sample(i) << 4 | 3
+            } else {
+                0xB0 | sample(i)
+            }
+        })));
+    }
+    let west = Arc::make_mut(&mut neighbor.sections[1]);
+    let full = Light::Full(Box::new(std::array::from_fn(|i| (i % 251) as u8)));
+    west.light = full.deflated().expect("repeated light compresses");
+    let mut region = [[None; 3]; 3];
+    region[1][1] = Some(&center);
+    region[1][0] = Some(&neighbor);
+    let pad = Padded::new(&region, 1);
+    for y in -B..16 + B {
+        for z in -B..16 + B {
+            for x in -B..16 + B {
+                let expected = if x < 0 && (0..16).contains(&z) {
+                    if (0..16).contains(&y) {
+                        (index(x, y, z) % 251) as u8
+                    } else {
+                        0xF0
+                    }
+                } else {
+                    let v = sample(index(x.clamp(0, 15), y, z.clamp(0, 15)));
+                    if (0..16).contains(&y) {
+                        v << 4 | 3
+                    } else {
+                        0xB0 | v
+                    }
+                };
+                assert_eq!(pad.light[pi(x, y, z)], expected, "{x} {y} {z}");
+            }
+        }
+    }
+}
+
+#[test]
+fn layer_cells_match_individual_zoomed_biomes_at_section_edges() {
+    let (cx, cz) = (-8, 3);
+    let mut chunks: Vec<_> = (0..9)
+        .map(|i| {
+            let mut c = Chunk::empty(cx + i % 3 - 1, cz + i / 3 - 1);
+            for y in 0..8 {
+                for z in 0..4 {
+                    for x in 0..4 {
+                        c.set_biome_cell(x, y, z, (1 + (x + 4 * z + 16 * y + 3 * i) % 43) as u16);
+                    }
+                }
+            }
+            c
+        })
+        .collect();
+    let plains = 88;
+    let (bx, bz) = (cx * 16, cz * 16);
+    for missing in [false, true] {
+        // A homogeneous column exercises the no-jitter case.
+        if missing {
+            chunks[4] = Chunk::empty(cx, cz);
+        }
+        let region = std::array::from_fn(|z| {
+            std::array::from_fn(|x| (!missing || x == 1 || z == 1).then_some(&chunks[z * 3 + x]))
+        });
+        for r in [0, 1, 2, 5, 7] {
+            let dim = (16 + 2 * r) as usize;
+            let zoom = BiomeZoom::new(-1729);
+            for by in [MIN_Y, MIN_Y + 1, MIN_Y + 14, MIN_Y + 15, MIN_Y + 16] {
+                let mut layer = Layer {
+                    zoomed: vec![NO_BIOME; dim * dim],
+                    colors: [[UNSET; 256]; 4],
+                };
+                for z in -r..16 + r {
+                    for x in -r..16 + r {
+                        let cell = (z + r) as usize * dim + (x + r) as usize;
+                        if layer.zoomed[cell] == NO_BIOME {
+                            layer.fill_cell(&region, zoom, plains, [bx, by, bz], [x, z], r);
+                        }
+                        let [qx, qy, qz] = zoom.quart_at_block(BlockPos::new(bx + x, by, bz + z));
+                        let chunk =
+                            region[((qz >> 2) - cz + 1) as usize][((qx >> 2) - cx + 1) as usize];
+                        let expected = chunk.map_or(plains, |c| c.biome(qx * 4, qy * 4, qz * 4));
+                        assert_eq!(layer.zoomed[cell], expected, "r {r}, {x} {by} {z}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Run explicitly with prepared assets; never silently pass without exercising geometry.
 /// With a shader pack lighting the faces, every face of a lone stone block has one colour; the
 /// game's face shading (up 1.0, down 0.5, north/south 0.8, east/west 0.6) is left to the pack.

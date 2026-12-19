@@ -325,91 +325,101 @@ fn visibility(pad: &Padded, info: &[Info]) -> u64 {
     visibility_reusing(pad, info, &mut Vec::new())
 }
 fn visibility_reusing(pad: &Padded, info: &[Info], stack: &mut Vec<usize>) -> u64 {
-    // The all-visible shortcut can leave a partially filled stack behind.
     stack.clear();
-    // Opaque cells are already visited: resolve each state's opacity once,
-    // then reuse this map for the flood fill and the uniform-section shortcuts.
-    let mut seen = [false; 4096];
-    let mut opaque_count = 0;
-    for y in 0..16 {
-        for z in 0..16 {
-            let row = pi(0, y, z);
-            for x in 0..16 {
-                let opaque = info[pad.blocks[row + x] as usize].solid;
-                seen[(y as usize) << 8 | (z as usize) << 4 | x] = opaque;
-                opaque_count += usize::from(opaque);
-            }
+    // One bit per open cell. A row is 16 consecutive blocks along X.
+    let mut open = [0u16; 256];
+    let (mut any, mut all) = (0, u16::MAX);
+    for (row, bits) in open.iter_mut().enumerate() {
+        let i = pi(0, (row >> 4) as i32, (row & 15) as i32);
+        let mut mask = 0;
+        for (x, &id) in pad.blocks[i..i + 16].iter().enumerate() {
+            mask |= u16::from(!info[id as usize].solid) << x;
         }
+        *bits = mask;
+        any |= mask;
+        all &= mask;
     }
-    if opaque_count == 0 {
+    if all == u16::MAX {
         return ALL_VISIBLE;
     }
-    if opaque_count == 4096 {
+    if any == 0 {
         return 0;
     }
-    let mut result = 0u64;
-    for start in 0..4096usize {
-        if seen[start] {
-            continue;
-        }
-        let mut faces = 0u8;
-        seen[start] = true;
-        stack.push(start);
-        while let Some(c) = stack.pop() {
-            let (x, y, z) = ((c & 15) as i32, (c >> 8) as i32, ((c >> 4) & 15) as i32);
-            if y == 0 {
-                faces |= 1 << 0;
-            }
-            if y == 15 {
-                faces |= 1 << 1;
-            }
-            if z == 0 {
-                faces |= 1 << 2;
-            }
-            if z == 15 {
-                faces |= 1 << 3;
-            }
-            if x == 0 {
-                faces |= 1 << 4;
-            }
-            if x == 15 {
-                faces |= 1 << 5;
-            }
-            // A single connected region touching all six faces sets every
-            // pair (including the diagonal); unvisited cavities cannot add more.
-            if faces == 0b11_1111 {
-                return ALL_VISIBLE;
-            }
-            for (dx, dy, dz) in [
-                (1, 0, 0),
-                (-1, 0, 0),
-                (0, 1, 0),
-                (0, -1, 0),
-                (0, 0, 1),
-                (0, 0, -1),
-            ] {
-                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-                if !(0..16).contains(&nx) || !(0..16).contains(&ny) || !(0..16).contains(&nz) {
-                    continue;
+    // Visit a contiguous run along X at once. The low end is just after
+    // the last closed bit below the seed. Adding the seed carries through
+    // the open bits from there to the high end.
+    #[inline]
+    fn take_run(row: &mut u16, overlap: u16) -> u16 {
+        debug_assert!(overlap != 0 && overlap & *row == overlap);
+        let seed = overlap & overlap.wrapping_neg();
+        let below = !*row & (seed - 1);
+        let low = 1 << (16 - below.leading_zeros());
+        let run = (seed - low) | (*row & !row.wrapping_add(seed));
+        *row &= !run;
+        run
+    }
+    let mut result = 0;
+    for start in 0..256 {
+        // Only components meeting a face contribute to the visibility graph.
+        let edge = if !(16..240).contains(&start) || start & 15 == 0 || start & 15 == 15 {
+            u16::MAX
+        } else {
+            0x8001
+        };
+        while open[start] & edge != 0 {
+            let seed = open[start] & edge;
+            let run = take_run(&mut open[start], seed);
+            // High bits identify (Y, Z), low bits are the run to expand.
+            stack.push(start << 16 | run as usize);
+            let mut faces = 0u8;
+            while let Some(item) = stack.pop() {
+                let (row, mask) = (item >> 16, item as u16);
+                let (y, z) = (row >> 4, row & 15);
+                if mask & 1 != 0 {
+                    faces |= 1 << 4;
                 }
-                let n = (ny << 8 | nz << 4 | nx) as usize;
-                if !seen[n] {
-                    seen[n] = true;
-                    stack.push(n);
+                if mask & 0x8000 != 0 {
+                    faces |= 1 << 5;
                 }
-            }
-        }
-        for a in 0..6 {
-            if faces & (1 << a) != 0 {
-                for b in 0..6 {
-                    if faces & (1 << b) != 0 {
-                        result |= 1 << (a * 6 + b);
+                let mut visit = |neighbor: usize| {
+                    let bits = &mut open[neighbor];
+                    while *bits & mask != 0 {
+                        let run = take_run(bits, *bits & mask);
+                        stack.push(neighbor << 16 | run as usize);
                     }
+                };
+                if y == 0 {
+                    faces |= 1;
+                } else {
+                    visit(row - 16);
+                }
+                if y == 15 {
+                    faces |= 2;
+                } else {
+                    visit(row + 16);
+                }
+                if z == 0 {
+                    faces |= 4;
+                } else {
+                    visit(row - 1);
+                }
+                if z == 15 {
+                    faces |= 8;
+                } else {
+                    visit(row + 1);
+                }
+                if faces == 0b11_1111 {
+                    return ALL_VISIBLE;
                 }
             }
-        }
-        if result == ALL_VISIBLE {
-            return result;
+            for side in 0..6 {
+                if faces & (1 << side) != 0 {
+                    result |= u64::from(faces) << (side * 6);
+                }
+            }
+            if result == ALL_VISIBLE {
+                return result;
+            }
         }
     }
     result
@@ -809,47 +819,111 @@ impl Padded {
         pad
     }
     fn fill(&mut self, region: &[[Option<&Chunk>; 3]; 3], sy: i32, own: &mut [u32; 4096]) {
+        use crate::chunk::{Light, index};
         self.blocks.resize(P * P * P, 0);
-        self.blocks.fill(0);
         self.light.resize(P * P * P, 0);
-        let (blocks, light) = (&mut self.blocks, &mut self.light);
-        let base_y = region[1][1].map_or(MIN_Y, Chunk::min_y) + sy * 16;
-        // The section itself is unpacked in one pass; the border cells of the
-        // neighbouring sections are read one by one.
-        own.fill(0);
-        let center = region[1][1].map(|c| &c.sections[sy as usize]);
-        if let Some(section) = center {
-            section.unpack(own);
-        }
-        for y in -B..16 + B {
-            let wy = base_y + y;
-            for z in -B..16 + B {
-                for x in -B..16 + B {
-                    let chunk = region[((z + 16) >> 4) as usize][((x + 16) >> 4) as usize];
-                    let i = pi(x, y, z);
-                    if let Some(c) = chunk {
-                        blocks[i] =
-                            if (0..16).contains(&x) && (0..16).contains(&y) && (0..16).contains(&z)
-                            {
-                                own[(y << 8 | z << 4 | x) as usize]
-                            } else {
-                                c.get(x & 15, wy, z & 15)
-                            };
-                        light[i] = c.light(x & 15, wy, z & 15);
-                    } else if let Some(c) = region[1][1] {
-                        // A neighbour not loaded continues this chunk's edge
-                        // column. As lit air, the outermost chunks' water drew
-                        // a wall toward it (fluids show both sides), a light
-                        // sheet in the water where far terrain carries on.
-                        // Vanilla draws no chunk without its neighbours.
-                        let (ex, ez) = (x.clamp(0, 15), z.clamp(0, 15));
-                        blocks[i] = c.get(ex, wy, ez);
-                        light[i] = c.light(ex, wy, ez);
+        let center = region[1][1];
+        let base_y = center.map_or(MIN_Y, Chunk::min_y) + sy * 16;
+
+        // Split each axis at section boundaries. Every cell in the padded
+        // cube is overwritten once, including absent and out-of-world rows.
+        const SPANS: [(i32, i32); 3] = [(-B, 0), (0, 16), (16, 16 + B)];
+        for (dz, (z0, z1)) in SPANS.into_iter().enumerate() {
+            for (dx, (x0, x1)) in SPANS.into_iter().enumerate() {
+                let neighbor = region[dz][dx];
+                // At a missing neighbour continue the centre's edge column,
+                // so water doesn't acquire a bright vertical wall.
+                let source = neighbor.or(center);
+                let width = (x1 - x0) as usize;
+                let clamp = |v: i32| {
+                    if neighbor.is_none() {
+                        v.clamp(0, 15)
                     } else {
-                        light[i] = 0xF0;
+                        v & 15
+                    }
+                };
+                let sx = clamp(x0);
+                let repeat = neighbor.is_none() && dx != 1;
+                for (dy, (y0, y1)) in SPANS.into_iter().enumerate() {
+                    let wy = base_y + y0;
+                    let section = source.and_then(|c| c.section_index(wy).map(|i| &c.sections[i]));
+                    let Some(section) = section else {
+                        let sky = if source.is_some_and(|c| wy < c.min_y()) {
+                            0
+                        } else {
+                            0xF0
+                        };
+                        for y in y0..y1 {
+                            for z in z0..z1 {
+                                let i = pi(x0, y, z);
+                                self.blocks[i..i + width].fill(0);
+                                self.light[i..i + width].fill(sky);
+                            }
+                        }
+                        continue;
+                    };
+                    let interior = (dx, dy, dz) == (1, 1, 1);
+                    if interior {
+                        section.unpack(own);
+                    }
+                    // Inactive sections can hold compressed light. Expand once
+                    // per section, never once per sample.
+                    let expanded;
+                    let layer = if matches!(section.light, Light::Deflated(_)) {
+                        expanded = Light::Full(section.light.expanded());
+                        &expanded
+                    } else {
+                        &section.light
+                    };
+                    let uniform = section.blocks.bits() == 0;
+                    for y in y0..y1 {
+                        for z in z0..z1 {
+                            let i = pi(x0, y, z);
+                            let j = index(sx, base_y + y, clamp(z));
+                            let blocks = &mut self.blocks[i..i + width];
+                            let light = &mut self.light[i..i + width];
+                            if interior {
+                                blocks.copy_from_slice(&own[j..j + width]);
+                            } else if uniform || repeat {
+                                blocks.fill(section.get(j));
+                            } else {
+                                for (k, id) in blocks.iter_mut().enumerate() {
+                                    *id = section.get(j + k);
+                                }
+                            }
+                            if repeat {
+                                light.fill(layer.get(j));
+                            } else {
+                                Self::light_row(layer, j, light);
+                            }
+                        }
                     }
                 }
             }
+        }
+    }
+
+    /// Rows start on a pair boundary and have even length (2 or 16).
+    #[inline]
+    fn light_row(layer: &crate::chunk::Light, start: usize, row: &mut [u8]) {
+        use crate::chunk::Light;
+        debug_assert!(start % 2 == 0 && row.len() % 2 == 0);
+        match layer {
+            Light::Uniform(level) => row.fill(*level),
+            Light::Full(data) => row.copy_from_slice(&data[start..start + row.len()]),
+            Light::Sky(data, block) => {
+                for (pair, &packed) in row.chunks_exact_mut(2).zip(&data[start >> 1..]) {
+                    pair[0] = (packed << 4) | block;
+                    pair[1] = (packed & 0xF0) | block;
+                }
+            }
+            Light::Block(sky, data) => {
+                for (pair, &packed) in row.chunks_exact_mut(2).zip(&data[start >> 1..]) {
+                    pair[0] = (sky << 4) | (packed & 0xF);
+                    pair[1] = (sky << 4) | (packed >> 4);
+                }
+            }
+            Light::Deflated(_) => unreachable!("expanded before the row loop"),
         }
     }
 }
@@ -956,6 +1030,43 @@ struct Layer {
     zoomed: Vec<u16>,
     colors: [[u32; 256]; 4],
 }
+impl Layer {
+    /// The 4x4 cells of BiomeManager share eight possible biome samples.
+    /// Only a mixed cell needs the seeded corner distances.
+    fn fill_cell(
+        &mut self,
+        region: &[[Option<&Chunk>; 3]; 3],
+        zoom: BiomeZoom,
+        plains: u16,
+        [bx, by, bz]: [i32; 3],
+        [x, z]: [i32; 2],
+        radius: i32,
+    ) {
+        let (qx, qy, qz) = ((x - 2) >> 2, (by - 2) >> 2, (z - 2) >> 2);
+        let corners: [u16; 8] = std::array::from_fn(|i| {
+            let i = i as i32;
+            let (x, y, z) = (qx + (i >> 2), qy + ((i >> 1) & 1), qz + (i & 1));
+            region[((z >> 2) + 1) as usize][((x >> 2) + 1) as usize]
+                .map_or(plains, |c| c.biome((x & 3) * 4, y * 4, (z & 3) * 4))
+        });
+        let jitter = corners[1..]
+            .iter()
+            .any(|&v| v != corners[0])
+            .then(|| zoom.corner_jitter([(bx >> 2) + qx, qy, (bz >> 2) + qz]));
+        let start = |q: i32| (q * 4 + 2).max(-radius);
+        let end = |q: i32| (q * 4 + 6).min(16 + radius);
+        let dim = (16 + 2 * radius) as usize;
+        for z in start(qz)..end(qz) {
+            let row = (z + radius) as usize * dim;
+            for x in start(qx)..end(qx) {
+                let i = jitter.as_ref().map_or(0, |j| {
+                    BiomeZoom::select_corner(BlockPos::new(bx + x, by, bz + z), j)
+                });
+                self.zoomed[row + (x + radius) as usize] = corners[i];
+            }
+        }
+    }
+}
 /// `ClientLevel.calculateBlockTint` behind a per-layer `BlockTintCache`: each
 /// block averages the colours of the biomes `BiomeManager.getBiome` picks (the
 /// eight-corner zoom) over a `(2r+1)^2` square at the block's own height.
@@ -1009,23 +1120,17 @@ impl<'a> Tints<'a> {
         for dz in -r..=r {
             for dx in -r..=r {
                 let cell = ((z + dz + r) as usize) * dim + (x + dx + r) as usize;
-                let mut biome = layer.zoomed[cell];
-                if biome == NO_BIOME {
-                    // BiomeManager.getBiome over the loaded chunks (plains
-                    // where there is none).
-                    let q = self
-                        .zoom
-                        .quart_at_block(BlockPos::new(bx + x + dx, by, bz + z + dz));
-                    let (rx, rz) = ((q[0] >> 2) - cx + 1, (q[2] >> 2) - cz + 1);
-                    biome = if (0..3).contains(&rx) && (0..3).contains(&rz) {
-                        self.region[rz as usize][rx as usize].map_or(self.plains, |c| {
-                            c.biome((q[0] & 3) * 4, q[1] * 4, (q[2] & 3) * 4)
-                        })
-                    } else {
-                        self.plains
-                    };
-                    layer.zoomed[cell] = biome;
+                if layer.zoomed[cell] == NO_BIOME {
+                    layer.fill_cell(
+                        self.region,
+                        self.zoom,
+                        self.plains,
+                        [bx, by, bz],
+                        [x + dx, z + dz],
+                        r,
+                    );
                 }
+                let biome = layer.zoomed[cell];
                 let c = match resolver {
                     Resolver::Grass => {
                         self.biomes
@@ -1115,7 +1220,8 @@ impl Mesher<'_> {
         for y in 0..16 {
             for z in 0..16 {
                 for x in 0..16 {
-                    let id = pad.blocks[pi(x, y, z)];
+                    let cell = pi(x, y, z);
+                    let id = pad.blocks[cell];
                     if id == 0 {
                         continue;
                     }
@@ -1124,12 +1230,17 @@ impl Mesher<'_> {
                         out.block_entities
                             .push(([center.x * 16 + x, base_y + y, center.z * 16 + z], id));
                     }
-                    if state.solid
-                        && Direction::ALL.iter().all(|d| {
-                            let [dx, dy, dz] = d.normal();
-                            info[pad.blocks[pi(x + dx, y + dy, z + dz)] as usize].solid
-                        })
-                    {
+                    // The two-block padding guarantees all six neighbours.
+                    // Reuse their indices for culling in Direction::ALL order.
+                    let adjacent = [
+                        cell - P * P,
+                        cell + P * P,
+                        cell - P,
+                        cell + P,
+                        cell - 1,
+                        cell + 1,
+                    ];
+                    if state.solid && adjacent.iter().all(|&i| info[pad.blocks[i] as usize].solid) {
                         continue;
                     }
                     if state.fluid.kind() != FluidKind::Empty {
@@ -1163,12 +1274,14 @@ impl Mesher<'_> {
                     };
                     let mut visible = [false; 6];
                     for d in Direction::ALL {
-                        let [dx, dy, dz] = d.normal();
-                        let neighbor = pad.blocks[pi(x + dx, y + dy, z + dz)];
+                        let neighbor = pad.blocks[adjacent[d as usize]];
                         let other = &info[neighbor as usize];
                         // LeavesBlock.skipRendering with opaque leaves.
                         let opaque_leaves = !self.cutout_leaves && state.leaves && other.leaves;
-                        visible[d as usize] = !opaque_leaves
+                        // A full opposing face is always hidden. Its face
+                        // class is already in the mesher's per-state table.
+                        visible[d as usize] = other.face[d.opposite() as usize] != 1
+                            && !opaque_leaves
                             && self
                                 .visibility
                                 .should_render_face(
@@ -1192,6 +1305,7 @@ impl Mesher<'_> {
                                 origin,
                                 face,
                                 ao,
+                                model.cube.is_some(),
                                 state,
                             );
                         }
@@ -1230,6 +1344,7 @@ impl Mesher<'_> {
         origin: [f32; 3],
         face: &BakedFace,
         ao: bool,
+        unit_cube: bool,
         state: &Info,
     ) {
         let q = &face.quad;
@@ -1245,8 +1360,15 @@ impl Mesher<'_> {
         // Grey level per vertex before tinting, and vanilla light coords.
         let (gray, coords) = if ao {
             let info = &self.tables.info;
-            let (brightness, coords) =
-                lighting::ambient_occlusion(pad, info, state, pos, &q.positions, q.facing);
+            let (brightness, coords) = lighting::ambient_occlusion(
+                pad,
+                info,
+                state,
+                pos,
+                &q.positions,
+                q.facing,
+                unit_cube,
+            );
             let gray = brightness.map(|b| lighting::scale(lighting::gray(b), directional));
             (gray, coords)
         } else {
@@ -1265,27 +1387,38 @@ impl Mesher<'_> {
         } else {
             &mut out.solid
         };
-        for i in 0..4 {
+        // Opaque leaves and fully opaque texels need no alpha cutout.
+        let layer = if face.opaque && !face.translucent || !self.cutout_leaves && state.leaves {
+            face.layer as u16 | OPAQUE_LAYER
+        } else {
+            face.layer as u16
+        };
+        let vertices: [TerrainVertex; 4] = std::array::from_fn(|i| {
             let g = gray[i] as u32;
             let rgb = match tint {
                 Some(t) => [16, 8, 0].map(|shift| g * (t >> shift & 255) / 255),
                 None => [g; 3],
             };
             let p = q.positions[i];
-            target.push(TerrainVertex::new(
-                [p[0] + origin[0], p[1] + origin[1], p[2] + origin[2]],
-                q.uv[i],
-                // Opaque leaves (forceOpaque) and quads over opaque texels draw in the
-                // solid layer: no alpha cutout (a dirt path's side skips its clear top row).
-                if face.opaque && !face.translucent || !self.cutout_leaves && state.leaves {
-                    face.layer as u16 | OPAQUE_LAYER
-                } else {
-                    face.layer as u16
-                },
-                emitting(pack_rgb(rgb), tier),
-                pack_coords(lighting::with_emission(coords[i], q.light_emission)),
-            ));
-        }
+            let pos = [p[0] + origin[0], p[1] + origin[1], p[2] + origin[2]];
+            let color = emitting(pack_rgb(rgb), tier);
+            let light = pack_coords(lighting::with_emission(coords[i], q.light_emission));
+            if unit_cube {
+                // The cube classifier checks all four positions and UVs.
+                // Its texture coordinates are exactly zero or one.
+                let uv = q.uv[i].map(|v| if v == 0.0 { 0 } else { UV_STEPS as u16 });
+                TerrainVertex {
+                    pos,
+                    uv,
+                    layer,
+                    color,
+                    light,
+                }
+            } else {
+                TerrainVertex::new(pos, q.uv[i], layer, color, light)
+            }
+        });
+        target.extend_from_slice(&vertices);
     }
 }
 /// Snapshot of the 3x3 chunk neighbourhood used by a worker job.
