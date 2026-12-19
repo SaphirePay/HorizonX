@@ -82,6 +82,45 @@ REPLACED = {'entity_engine#208', 'entity_engine#226'}
 
 # Port rows whose text V2 changed for its own speed: the same change, written against V2's text.
 V2_FORMS = {
+    # The engine now tracks orb IDs when pruning saved entities.
+    'entity_engine#163': (
+        '''            .chain(self.others.iter().map(|e| e.id))
+            .chain(self.orbs.iter().map(|e| e.id))
+            .collect();''',
+        '''            .chain(self.others.iter().map(|e| e.id))
+            .chain(self.orbs.iter().map(|e| e.id))
+            .chain(self.tnts.iter().map(|e| e.id))
+            .chain(self.falling.iter().map(|e| e.id))
+            .chain(self.tridents.iter().map(|e| e.id))
+            .chain(self.rockets.iter().map(|e| e.id))
+            .chain(self.creatures.projectiles.iter().map(|e| e.id))
+            .chain(self.potions.thrown.iter().map(|e| e.id))
+            .chain(self.dragon.iter().map(|e| e.id))
+            .collect();'''),
+    # Preserve plugin data on the tag built from the saved orb ID.
+    'entity_engine#182': (
+        '''            let tag = with_raw(entity_nbt::orb_to_nbt(o, uuid), self.persist.raw.get(&o.id));''',
+        '''            let tag = crate::game::paper_fam_entity::keep_plugin(
+                with_raw(entity_nbt::orb_to_nbt(o, uuid), self.persist.raw.get(&o.id)),
+                self.persist.raw.get(&o.id),
+            );'''),
+    # Decoration knows its level (structures' level) before it runs.
+    'ev_world_engine#39': (
+        '''            if let Err(e) = worker.decorate(&mut array) {''',
+        '''            horizon_world::worldgen::structure::start::STRUCTURE_LEVEL.with_borrow_mut(|level| level.clone_from(&self.dimension));
+            if let Err(e) = worker.decorate(&mut array) {'''),
+    # Respect save-off while retaining the idle memory release.
+    'zz_idle_engine#3': (
+        '''                if state.autosave {
+                    self.save_game()?;
+                }
+''',
+        '''                if state.autosave {
+                    self.save_game()?;
+                }
+                horizon_threads::release_free_memory();
+                horizon_threads::trim_working_set();
+'''),
     # HorizonsX 11-07: rows whose text V2 changed since (11-06 16:20 onwards): the same change on today's text.
     # Spawning walks each player chunk once (34e43cef9): once for each chunk and plugin reach, so a player whose
     # reach a plugin changed (PlayerNaturallySpawnCreaturesEvent) keeps it.
