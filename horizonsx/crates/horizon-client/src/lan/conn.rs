@@ -1419,6 +1419,8 @@ const SHARED_FRAME_BYTES: usize = 32 << 20;
 /// Compressed frame contents by the body they were made from: its length,
 /// two independently keyed 64-bit hashes of it, and the threshold.
 struct SharedFrames {
+    /// Connections that can actually reuse compressed play packets.
+    writers: AtomicUsize,
     hashers: (std::hash::RandomState, std::hash::RandomState),
     frames: Mutex<FrameCache>,
     /// [`SHARED_FRAME_BYTES`].
@@ -1434,19 +1436,43 @@ struct FrameCache {
 /// Let go of the compressed chunk frames kept for other players (up to [`SHARED_FRAME_BYTES`]),
 /// when nobody is online to be sent them; the bytes let go of.
 pub fn forget_shared_frames() -> usize {
-    let mut cache = SharedFrames::get().frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let bytes = cache.bytes;
-    *cache = FrameCache::default();
-    bytes
+    SharedFrames::get().clear()
+}
+
+/// Owned by a connection's write loop, including error and timeout exits.
+struct FrameWriter<'a>(&'a SharedFrames);
+
+impl Drop for FrameWriter<'_> {
+    fn drop(&mut self) {
+        if self.0.writers.fetch_sub(1, Ordering::Relaxed) == 2 {
+            self.0.clear();
+        }
+    }
 }
 
 impl SharedFrames {
+    fn register(&self) -> FrameWriter<'_> {
+        self.writers.fetch_add(1, Ordering::Relaxed);
+        FrameWriter(self)
+    }
+
+    fn shared(&self) -> bool {
+        self.writers.load(Ordering::Relaxed) > 1
+    }
+
+    fn clear(&self) -> usize {
+        // Free the old buffers outside the lock. Frames being written still own an Arc.
+        let old = std::mem::take(&mut *self.frames.lock().unwrap_or_else(PoisonError::into_inner));
+        old.bytes
+    }
+
     fn get() -> &'static Self {
         static FRAMES: std::sync::OnceLock<SharedFrames> = std::sync::OnceLock::new();
         FRAMES.get_or_init(|| Self::new(SHARED_FRAME_BYTES))
     }
     fn new(limit: usize) -> Self {
         Self {
+            writers: AtomicUsize::new(0),
             hashers: Default::default(),
             frames: Mutex::default(),
             limit,
@@ -1468,6 +1494,10 @@ impl SharedFrames {
         }
         let contents: Arc<[u8]> = horizon_protocol::frame::contents(body, Some(threshold))?.into();
         let mut cache = cache();
+        // The other connection may have left while this one compressed.
+        if !self.shared() {
+            return Ok(contents);
+        }
         if cache.frames.insert(key, contents.clone()).is_none() {
             cache.order.push_back(key);
             cache.bytes += contents.len();
@@ -1488,7 +1518,7 @@ impl SharedFrames {
 /// times. The bytes on the wire are the same.
 fn send_body(writer: &mut ConnWriter, body: &[u8]) -> horizon_protocol::Result<()> {
     match writer.threshold {
-        Some(t) if body.len() >= t.max(SHARED_FRAME_MIN) => {
+        Some(t) if body.len() >= t.max(SHARED_FRAME_MIN) && SharedFrames::get().shared() => {
             writer.send_contents(&SharedFrames::get().contents(body, t)?)
         }
         _ => writer.send(body),
@@ -1523,6 +1553,7 @@ fn write_loop(
     pending: Arc<AtomicUsize>,
 ) {
     let mut sent_at: Option<(i64, Instant)> = None;
+    let _frame_writer = writer.threshold.map(|_| SharedFrames::get().register());
     let mut next = Instant::now() + KEEP_ALIVE_EVERY;
     loop {
         let write = |writer: &mut ConnWriter, body: Vec<u8>| {
@@ -1768,6 +1799,7 @@ mod tests {
     fn shared_frames_are_the_frames_compressed_here() {
         use horizon_protocol::frame;
         let frames = SharedFrames::new(usize::MAX);
+        let _writers = [frames.register(), frames.register()];
         let a: Vec<u8> = (0..40_000u32).map(|i| (i * 7 % 13) as u8).collect();
         let mut b = a.clone();
         b[20_000] ^= 1;
@@ -1780,12 +1812,35 @@ mod tests {
     }
 
     #[test]
+    fn large_frames_are_retained_only_while_other_writers_can_reuse_them() {
+        let frames = SharedFrames::new(1 << 20);
+        let body = vec![7; 9000];
+        let first = frames.register();
+        assert!(!frames.shared());
+        let direct = frames.contents(&body, 256).unwrap();
+        assert_eq!(frames.frames.lock().unwrap().bytes, 0);
+        let second = frames.register();
+        assert!(frames.shared());
+        let held = frames.contents(&body, 256).unwrap();
+        assert!(Arc::ptr_eq(&held, &frames.contents(&body, 256).unwrap()));
+        drop(second);
+        assert_eq!(frames.frames.lock().unwrap().bytes, 0);
+        // A write in progress survives eviction and cannot repopulate a solo cache.
+        assert_eq!(held, direct);
+        assert_eq!(frames.contents(&body, 256).unwrap(), direct);
+        assert!(frames.frames.lock().unwrap().frames.is_empty());
+        drop(first);
+        assert_eq!(frames.writers.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn shared_frames_keep_the_newest_within_their_limit() {
         let first = SharedFrames::new(0)
             .contents(&[1; 9000], 256)
             .unwrap()
             .len();
         let frames = SharedFrames::new(first * 2);
+        let _writers = [frames.register(), frames.register()];
         for n in 0..5u8 {
             frames.contents(&[n; 9000], 256).unwrap();
         }

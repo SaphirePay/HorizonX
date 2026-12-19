@@ -880,6 +880,11 @@ impl Streaming {
                                             let meshes =
                                                 std::mem::take(&mut *shared.meshes.lock().unwrap());
                                             drop(meshes);
+                                            // Once generation has settled the large light buffers
+                                            // are idle too, even with players still connected.
+                                            if decorates {
+                                                crate::light::release_scratch();
+                                            }
                                             horizon_threads::release_free_memory();
                                         }
                                         queue = tasks.jobs.lock().unwrap();
