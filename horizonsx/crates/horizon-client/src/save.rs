@@ -1292,6 +1292,20 @@ pub fn client_heightmaps_in(
         .map(|(id, m)| (*id, m.raw_data().iter().map(|&w| w as i64).collect()))
         .collect()
 }
+/// Decode a cold section once. Calling Light::get for each nibble would
+/// decompress the entire section up to 8,192 times during a save.
+fn saved_light_layers(light: &Light, save_sky: bool) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    if matches!(light, Light::Deflated(_)) {
+        let (sky, block) = light.layers();
+        let any = block.iter().any(|&b| b != 0);
+        return (save_sky.then_some(sky), any.then_some(block));
+    }
+    (
+        save_sky.then(|| nibbles(light, true)),
+        light.any_block_light().then(|| nibbles(light, false)),
+    )
+}
+
 /// Vanilla light layer (nibbles, index y<<8|z<<4|x, low nibble first).
 fn nibbles(light: &Light, sky: bool) -> Vec<u8> {
     let mut out = vec![0u8; 2048];
@@ -1385,12 +1399,13 @@ pub fn encode_with(
             ("biomes", Tag::compound(biome_tag)),
         ];
         if chunk.lit {
-            let block_lit = section.light.any_block_light();
-            if block_lit {
-                entries.push(("BlockLight", Tag::ByteArray(nibbles(&section.light, false))));
+            let save_sky = sky_light && top_sky.is_some_and(|top| si <= top + 1);
+            let (sky, block) = saved_light_layers(&section.light, save_sky);
+            if let Some(bytes) = block {
+                entries.push(("BlockLight", Tag::ByteArray(bytes)));
             }
-            if sky_light && top_sky.is_some_and(|top| si <= top + 1) {
-                entries.push(("SkyLight", Tag::ByteArray(nibbles(&section.light, true))));
+            if let Some(bytes) = sky {
+                entries.push(("SkyLight", Tag::ByteArray(bytes)));
             }
         }
         let _ = air;
@@ -6278,6 +6293,19 @@ mod tests {
             "minecraft:creaking_heart",
         );
         assert!(lonely.get("creaking").is_none());
+    }
+    #[test]
+    fn cold_light_saves_the_same_layers_including_absent_ones() {
+        for value in [0xf0, 0x07, 0xf2] {
+            let mut data = Box::new([0; 4096]);
+            data[0] = value;
+            data[4095] = value;
+            let light = Light::packed(data);
+            let cold = light.deflated().expect("sparse light compresses");
+            for sky in [false, true] {
+                assert_eq!(saved_light_layers(&cold, sky), saved_light_layers(&light, sky));
+            }
+        }
     }
     #[test]
     fn light_nibbles_use_vanilla_order() {

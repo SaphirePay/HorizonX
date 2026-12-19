@@ -263,11 +263,20 @@ struct Frozen {
     words: std::sync::OnceLock<Box<[u64]>>,
 }
 impl Frozen {
+    fn decode(&self) -> Vec<u64> {
+        let bytes = lz4_flex::decompress_size_prepended(&self.bytes).unwrap_or_default();
+        bytes
+            .chunks_exact(8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])))
+            .collect()
+    }
     fn words(&self) -> &[u64] {
-        self.words.get_or_init(|| {
-            let bytes = lz4_flex::decompress_size_prepended(&self.bytes).unwrap_or_default();
-            bytes.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]))).collect()
-        })
+        self.words.get_or_init(|| self.decode().into_boxed_slice())
+    }
+    /// A one-shot copy for a save or thaw must not also retain a decoded
+    /// copy in the original section, which may stay cold for hours.
+    fn copy_words(&self) -> Vec<u64> {
+        self.words.get().map_or_else(|| self.decode(), |w| w.to_vec())
     }
 }
 impl PalettedContainer {
@@ -329,7 +338,10 @@ impl PalettedContainer {
     }
     /// HorizonsX: a frozen container with its words back as they were (None: it isn't frozen).
     pub fn thawed(&self) -> Option<Self> {
-        self.frozen.as_ref().map(|f| Self { words: f.words().to_vec(), ..self.clone_shallow() })
+        self.frozen.as_ref().map(|f| Self {
+            words: f.copy_words(),
+            ..self.clone_shallow()
+        })
     }
     /// Whether the words are compressed ([`Self::frozen`]).
     pub fn is_frozen(&self) -> bool {
@@ -348,8 +360,8 @@ impl PalettedContainer {
     }
     /// A frozen container's words back in place, before a write.
     fn thaw_in_place(&mut self) {
-        if let Some(f) = self.frozen.take() {
-            self.words = f.words().to_vec();
+        if let Some(mut f) = self.frozen.take() {
+            self.words = f.words.take().map_or_else(|| f.decode(), |w| w.into_vec());
         }
     }
     #[inline]
@@ -693,12 +705,24 @@ impl PalettedContainer {
                 return Packed {
                     palette: palette.clone(),
                     bits: self.bits,
-                    data: Some(self.words().to_vec()),
+                    data: Some(match &self.frozen {
+                        Some(frozen) => frozen.copy_words(),
+                        None => self.words.clone(),
+                    }),
                 };
             }
             // Wire and disk input can contain unused entries or non-zero
             // padding. Global IDs must be remapped to the saved width too.
             _ => {}
+        }
+        // Rebuilding a non-canonical palette also reads the words. Do it
+        // on a temporary thawed copy if no decoded copy exists yet.
+        if let Some(frozen) = &self.frozen {
+            if frozen.words.get().is_none() {
+                let mut temp = self.clone_shallow();
+                temp.words = frozen.decode();
+                return temp.pack();
+            }
         }
         let entries = self.strategy.entries();
         let mut values = vec![0u32; entries];
@@ -886,6 +910,24 @@ mod tests {
         let mut edited = again;
         edited.set(7, 3);
         assert!(!edited.is_frozen() && edited.get(7) == 3 && edited.get(8) == c.get(8));
+    }
+    #[test]
+    fn a_save_and_a_thaw_do_not_warm_the_cold_snapshot() {
+        let values = (0..4096).map(|i| i / 256).collect::<Vec<u32>>();
+        let mut original = PalettedContainer::from_values(BLOCKS, &values);
+        for edited in [false, true] {
+            if edited {
+                original.set(3, 42);
+            }
+            let frozen = original.frozen().unwrap();
+            let bytes = frozen.heap_bytes();
+            assert_eq!(frozen.pack(), original.pack());
+            assert_eq!(frozen.thawed().unwrap(), original);
+            assert_eq!(frozen.heap_bytes(), bytes);
+            assert!(frozen.frozen.as_ref().unwrap().words.get().is_none());
+            assert_eq!(frozen.get(3), original.get(3));
+            assert_eq!(frozen.pack(), original.pack());
+        }
     }
     #[test]
     fn mapped_unpack_reads_frozen_words_and_partial_last_words() {

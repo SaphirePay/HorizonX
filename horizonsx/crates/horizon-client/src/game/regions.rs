@@ -2478,7 +2478,7 @@ impl<'a> Game<'a> {
     /// spawning and the custom spawners, raids, the scoreboard, advancements and boss bars, the network,
     /// sleep, the End, sculk, the block entities' client animations and game tests. In `tick_world`'s order.
     pub(super) fn tick_world_after_regions(&mut self) -> Result<()> {
-        horizon_client::spans::time("cool_light", || self.cool_light());
+        horizon_client::spans::time("cool_light", || self.cool_light(false));
         horizon_client::spans::time("tick_maps", || self.tick_maps());
         self.tick_lodestone_compasses();
         horizon_client::spans::time("entity_portals", || {
@@ -2558,7 +2558,7 @@ impl<'a> Game<'a> {
         }
         // A resident region holds its players' whole view: most of its chunks tick nowhere.
         if self.region_worker {
-            phase("cool_light", || self.cool_light());
+            phase("cool_light", || self.cool_light(false));
         }
         result
     }
@@ -2894,38 +2894,54 @@ impl<'a> Game<'a> {
     }
 }
 
-/// HorizonsX: a 64th of the level's chunks a tick looked at by [`Game::cool_light`].
-const COOL_SLICES: u64 = 64;
+/// Spread the work over 12.8 s at 20 TPS. A single region processes one
+/// small slice per tick. Explicitly enabled region workers run every fourth tick.
+const COOL_TICKS: u64 = 256;
 
 impl Game<'_> {
-    /// HorizonsX: the light of chunks nothing ticks is kept compressed ([`horizon_client::chunk::Light::deflated`]),
-    /// and thawed once they tick again. Those are most of a server's chunks (the view reaches past the simulation
-    /// distance): about a sixth of the bytes for their light. Only a dedicated server's level does it, a slice a tick.
-    fn cool_light(&mut self) {
-        // Off unless `HORIZON_COOL_CHUNKS=1`: measured 11-09 with 600 spread players, the compressing cost 36-55 ms a
-        // tick across the region games and private memory stayed 6.3-6.7 GB.
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("HORIZON_COOL_CHUNKS").is_ok_and(|v| v.trim() == "1")) {
-            return;
-        }
+    /// Store distant, non-ticking sections compressed. The normal dedicated
+    /// server only does this with a view larger than its simulation area.
+    /// Split regions still require opt-in because their aggregate work grows
+    /// with the number of active regions.
+    pub(super) fn cool_light(&mut self, single_region: bool) {
+        static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
         if self.options.dedicated.is_none() && !self.region_worker {
             return;
         }
-        // Every 4th tick: a chunk that started ticking thaws within 4 ticks (a frozen one reads correctly meanwhile),
-        // and compressing the chunks players' views reach cost 36 ms a tick across 120 regions done each tick.
-        if self.ticks % 4 != 0 {
+        let mode = MODE.get_or_init(|| {
+            std::env::var("HORIZON_COOL_CHUNKS").ok().map(|v| v.trim() == "1")
+        });
+        let automatic = single_region
+            && !self.region_worker
+            && self.settings.render_distance > self.settings.simulation_distance.saturating_add(2);
+        if !mode.unwrap_or(automatic) {
             return;
         }
+        let interval = if single_region { 1 } else { 4 };
+        if self.ticks % interval != 0 {
+            return;
+        }
+        // Avoid copying snapshots or competing with a join or pre-generation.
+        // Thaw ticking chunks immediately even when other work is in flight.
+        let cooling = !single_region || (!self.pregen_runs_here()
+            && !self.streaming.busy()
+            && self.lan.as_ref().is_some_and(|h| h.hub.guests.iter().any(|g| h.hub.here(g))));
+        let started = std::time::Instant::now();
         let levels = self.tickets.levels();
-        let slice = (self.ticks / 4) % COOL_SLICES;
+        let slices = COOL_TICKS / interval;
+        let slice = (self.ticks / interval) % slices;
         let ticking = |x: i32, z: i32| levels.block_ticking(x, z);
         type Swap = (usize, Option<horizon_client::chunk::Light>, Option<horizon_core::paletted::PalettedContainer>);
         let mut changes: Vec<((i32, i32), Vec<Swap>)> = Vec::new();
         for (&(x, z), chunk) in self.world.chunks.iter() {
             let hot = ticking(x, z);
-            // Ticking chunks are thawed every tick (a chunk a player came near ticks thawed); the rest are
-            // looked at a slice a tick.
-            if !hot && ((x.wrapping_mul(31) ^ z.wrapping_mul(17)) as u64) % COOL_SLICES != slice {
+            if !hot
+                && (!cooling
+                    || ((x.wrapping_mul(31) ^ z.wrapping_mul(17)) as u64) % slices != slice
+                    || !chunk.lit
+                    || !chunk.postprocess.is_empty()
+                    || (single_region && started.elapsed() >= std::time::Duration::from_millis(2)))
+            {
                 continue;
             }
             if hot

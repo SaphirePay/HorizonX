@@ -8072,6 +8072,11 @@ impl Game<'_> {
             if by_region {
                 horizon_client::spans::time("tick_lan_packets", || self.tick_lan_packets());
             }
+            // A single region stays on the main tick. It never reaches the
+            // region-worker cooling pass.
+            if self.options.dedicated.is_some() {
+                horizon_client::spans::time("cool_light", || self.cool_light(true));
+            }
             self.cache_players(true);
             horizon_client::spans::time("tick_blocks", || self.tick_blocks())?;
         }
