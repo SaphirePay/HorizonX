@@ -273,9 +273,10 @@ struct LightScratch {
     block: Vec<u8>,
     queue: Vec<u32>,
     sky_queue: Vec<u32>,
-    present: Vec<bool>,
     lowest: Vec<i32>,
     ids: Box<[u32; 4096]>,
+    /// A section's light properties per block (`LightTables::info`).
+    infos: Box<[u32; 4096]>,
 }
 
 impl LightScratch {
@@ -286,9 +287,9 @@ impl LightScratch {
             block: Vec::new(),
             queue: Vec::new(),
             sky_queue: Vec::new(),
-            present: vec![false; W * W],
             lowest: vec![0; W * W],
             ids: Box::new([0u32; 4096]),
+            infos: Box::new([0u32; 4096]),
         }
     }
 
@@ -306,8 +307,8 @@ impl LightScratch {
     }
 }
 
-/// HorizonsX: the lighting scratch (about 4.4 MB at full height) in a shared pool rather than one per
-/// thread for good: every thread can light, and at most `KEPT_SCRATCH` stay allocated between jobs. One per
+/// Lighting scratch (about 4.4 MB at full height) shared between jobs. At most
+/// `KEPT_SCRATCH` stay allocated between jobs. One per
 /// thread held 66 MB on 15 generation workers.
 static SCRATCH_POOL: std::sync::Mutex<Vec<Box<LightScratch>>> = std::sync::Mutex::new(Vec::new());
 const KEPT_SCRATCH: usize = 4;
@@ -333,6 +334,36 @@ pub fn light_chunk(
     lit
 }
 
+/// Horizontal steps from column `col` of the 48-wide region to the nearest
+/// column of the centre chunk (16..32 on both axes): a cell there needs more
+/// than this much light for any of it to reach the centre, since light loses
+/// at least 1 per step. 15 and more: the column cannot matter at all.
+const fn centre_distance() -> [u8; W * W] {
+    let mut out = [0u8; W * W];
+    let mut z = 0;
+    while z < W {
+        let mut x = 0;
+        while x < W {
+            let dx = 16usize.saturating_sub(x) + x.saturating_sub(31);
+            let dz = 16usize.saturating_sub(z) + z.saturating_sub(31);
+            out[z * W + x] = (dx + dz) as u8;
+            x += 1;
+        }
+        z += 1;
+    }
+    out
+}
+static CENTRE_DISTANCE: [u8; W * W] = centre_distance();
+
+/// A column is worked on when it is loaded and close enough to the centre
+/// (distance below 15); others hold this, which no light level exceeds.
+const SKIP: u8 = 255;
+
+/// HorizonsX: the region's cells stored column by column (`col * h + y`, `col = z * 48 + x`), so the sky
+/// runs down a column and the per-column seeding read contiguous memory, and only the columns within 14
+/// steps of the centre chunk are set up and flooded: light loses at least 1 per step, so no light from
+/// farther away reaches the centre, and a cell is only queued while its light can still reach it. The
+/// result is exactly `old_light_chunk`'s (same rules, same fixed point inside the centre).
 fn light_chunk_with_scratch(
     region: &[[Option<&Chunk>; 3]; 3],
     tables: &LightTables,
@@ -355,51 +386,131 @@ fn light_chunk_with_scratch(
     let h = ((top_section + 1) * 16).min(sections * 16);
     let total = W * W * h;
 
-    scratch.states.resize(total, 0);
-    scratch.states.fill(0);
-    scratch.sky.resize(total, 0);
-    scratch.sky.fill(0);
-    scratch.block.resize(total, 0);
-    scratch.block.fill(0);
-    scratch.clear_queues();
+    // Per column: its distance to the centre, or SKIP.
+    let mut dist = [SKIP; W * W];
+    for z in 0..W {
+        for x in 0..W {
+            let col = z * W + x;
+            let d = CENTRE_DISTANCE[col];
+            if d < 15 && region[z / 16][x / 16].is_some() {
+                dist[col] = d;
+            }
+        }
+    }
 
+    scratch.states.resize(total, 0);
+    scratch.sky.resize(total, 0);
+    scratch.block.resize(total, 0);
+    scratch.clear_queues();
     let states = &mut scratch.states[..total];
     let sky = &mut scratch.sky[..total];
     let block = &mut scratch.block[..total];
+    // Only worked columns are cleared; the others are never read.
+    for col in 0..W * W {
+        if dist[col] != SKIP {
+            let range = col * h..col * h + h;
+            states[range.clone()].fill(0);
+            sky[range.clone()].fill(0);
+            block[range].fill(0);
+        }
+    }
     let queue = &mut scratch.queue;
     let sky_queue = &mut scratch.sky_queue;
     let ids = &mut scratch.ids;
+    let infos = &mut scratch.infos;
+    // Light properties per palette entry (a list palette holds at most 256 values).
+    let mut palette_info = [0u32; 256];
+    // Queue entries: `col << 20 | y` (the 2,304 columns fit in the top 12 bits).
+    let at = |col: usize, y: usize| (col << 20 | y) as u32;
 
     for (dz, row) in region.iter().enumerate() {
-        let z_base = dz * 16;
         for (dx, chunk) in row.iter().enumerate() {
             let Some(chunk) = chunk else { continue };
-            let x_base = dx * 16;
+            // This chunk's worked columns.
+            let mut cols: [(u16, u16, u8); 256] = [(0, 0, 0); 256];
+            let mut n = 0;
+            for lz in 0..16 {
+                for lx in 0..16 {
+                    let col = (dz * 16 + lz) * W + dx * 16 + lx;
+                    if dist[col] != SKIP {
+                        cols[n] = (col as u16, (lz << 4 | lx) as u16, dist[col]);
+                        n += 1;
+                    }
+                }
+            }
+            if n == 0 {
+                continue;
+            }
+            let cols = &cols[..n];
             for (si, section) in chunk.sections.iter().enumerate().take(top_section) {
-                if section.is_uniform(0) {
+                let y_base = si * 16;
+                // A section whose every possible block lights alike (stone, ores, deepslate and dirt are
+                // all opaque full blocks; air, cave air and grass all let light through) is filled at
+                // once, without reading its blocks.
+                let alike = section.blocks.palette_values().and_then(|values| {
+                    let first = *tables.info.get(values[0] as usize)?;
+                    values[1..]
+                        .iter()
+                        .all(|&v| tables.info.get(v as usize) == Some(&first))
+                        .then_some(first)
+                });
+                if let Some(info) = alike {
+                    if info == 0 {
+                        continue;
+                    }
+                    let emission = (info >> 16) as u8;
+                    for &(col, _, d) in cols {
+                        let p = col as usize * h + y_base;
+                        states[p..p + 16].fill(info as u16);
+                        if emission > 0 {
+                            block[p..p + 16].fill(emission);
+                            if emission > d {
+                                for y in y_base..y_base + 16 {
+                                    queue.push(at(col as usize, y));
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
-                section.unpack(ids);
-                let y_base = si * 16;
-                for ly in 0..16 {
-                    let y = y_base + ly;
-                    let y_offset = y * (W * W);
-                    for lz in 0..16 {
-                        let z = z_base + lz;
-                        let p_row = y_offset + z * W + x_base;
-                        let i_row = (ly << 8) | (lz << 4);
-                        for lx in 0..16 {
-                            let id = ids[i_row + lx];
-                            if id == 0 {
-                                continue;
-                            }
-                            let p = p_row + lx;
-                            let info = tables.info[id as usize];
-                            states[p] = info as u16;
-                            let emission = info >> 16;
+                // Each block's light properties straight from the packed palette indices.
+                let mut emits = false;
+                let mapped = match section.blocks.palette_values() {
+                    Some(values) if values.len() <= palette_info.len() => {
+                        for (slot, &v) in values.iter().enumerate() {
+                            // A palette can retain an unused state after an
+                            // edit. Unknown slots cannot contribute light.
+                            let info = tables.info.get(v as usize).copied().unwrap_or(0);
+                            emits |= info >> 16 != 0;
+                            palette_info[slot] = info;
+                        }
+                        section
+                            .blocks
+                            .unpack_mapped(&palette_info[..values.len()], &mut infos[..])
+                    }
+                    _ => false,
+                };
+                if !mapped {
+                    section.unpack(ids);
+                    for (info, &id) in infos.iter_mut().zip(ids.iter()) {
+                        *info = tables.info[id as usize];
+                        emits |= *info >> 16 != 0;
+                    }
+                }
+                for &(col, xz, d) in cols {
+                    let base = col as usize * h + y_base;
+                    let column = &mut states[base..base + 16];
+                    for (ly, state) in column.iter_mut().enumerate() {
+                        *state = infos[ly << 8 | xz as usize] as u16;
+                    }
+                    if emits {
+                        for ly in 0..16 {
+                            let emission = (infos[ly << 8 | xz as usize] >> 16) as u8;
                             if emission > 0 {
-                                block[p] = emission as u8;
-                                queue.push(p as u32);
+                                block[base + ly] = emission;
+                                if emission > d {
+                                    queue.push(at(col as usize, y_base + ly));
+                                }
                             }
                         }
                     }
@@ -408,47 +519,31 @@ fn light_chunk_with_scratch(
         }
     }
 
-    // Columns of missing neighbour chunks neither hold nor pass light.
-    scratch.present.resize(W * W, false);
-    for z in 0..W {
-        for x in 0..W {
-            scratch.present[z * W + x] = region[z / 16][x / 16].is_some();
-        }
-    }
-    let present = &scratch.present[..W * W];
-
-    scratch.lowest.resize(W * W, h as i32);
-    let lowest = &mut scratch.lowest[..W * W];
-
-    for z in 0..W {
-        for x in 0..W {
-            let col = z * W + x;
-            if !present[col] || !sky_light {
+    if sky_light {
+        let lowest = &mut scratch.lowest;
+        lowest.resize(W * W, h as i32);
+        // Sky sources: down each column from the open top to the first
+        // occluded edge.
+        for col in 0..W * W {
+            if dist[col] == SKIP {
                 lowest[col] = h as i32;
                 continue;
             }
-            // The top layer (above the occupied range) is always open sky.
-            let mut y = h as i32 - 1;
-            let mut p = (h - 1) * (W * W) + col;
-            sky[p] = 15;
-            while y > 0 {
-                let next_p = p - (W * W);
-                if tables.packed_edge_occluded(states[p], states[next_p]) {
-                    break;
-                }
+            let c = &states[col * h..col * h + h];
+            let s = &mut sky[col * h..col * h + h];
+            let mut y = h - 1;
+            s[y] = 15;
+            while y > 0 && !tables.packed_edge_occluded(c[y], c[y - 1]) {
                 y -= 1;
-                p = next_p;
-                sky[p] = 15;
+                s[y] = 15;
             }
-            lowest[col] = y;
+            lowest[col] = y as i32;
         }
-    }
-
-    if sky_light {
+        // Seed propagation from the source cells that border darker cells.
         for z in 0..W {
             for x in 0..W {
                 let col = z * W + x;
-                if !present[col] {
+                if dist[col] == SKIP {
                     continue;
                 }
                 let own = lowest[col];
@@ -459,20 +554,17 @@ fn light_chunk_with_scratch(
                     (x, z.wrapping_sub(1)),
                     (x, z + 1),
                 ] {
-                    if nx < W && nz < W && present[nz * W + nx] {
+                    if nx < W && nz < W && dist[nz * W + nx] != SKIP {
                         deepest = deepest.max(lowest[nz * W + nx]);
                     }
                 }
-                // Seed propagation from the source cells that border darker cells.
                 let from = own.max(0) as usize;
                 let to = (deepest as usize).min(h.saturating_sub(1));
                 if from <= to {
-                    let mut p = from * (W * W) + col;
-                    for _ in from..=to {
-                        if sky[p] == 15 {
-                            sky_queue.push(p as u32);
+                    for y in from..=to {
+                        if sky[col * h + y] == 15 {
+                            sky_queue.push(at(col, y));
                         }
-                        p += W * W;
                     }
                 }
             }
@@ -481,58 +573,61 @@ fn light_chunk_with_scratch(
 
     let block_masks = &tables.block_masks;
     let types = tables.types;
-
     let spread = |light: &mut [u8], queue: &mut Vec<u32>| {
         let mut head = 0;
         while head < queue.len() {
-            let p = queue[head] as usize;
+            let e = queue[head] as usize;
             head += 1;
+            let (col, y) = (e >> 20, e & 0xF_FFFF);
+            let p = col * h + y;
             let level = light[p];
             if level <= 1 {
                 continue;
             }
             let min_threshold = level - 1;
-            let y = p / (W * W);
-            let col = p % (W * W);
+            let from_row = (states[p] >> 4) as usize * types;
             let z = col / W;
-            let x = col % W;
-            let from = states[p];
-            let from_row = (from >> 4) as usize * types;
-
-            // Neighbours by linear offset; `present` only depends on the
-            // column, and the axis bounds rule out wrapping.
-            macro_rules! step_neighbour {
-                ($d:expr, $q:expr) => {{
-                    let q = $q;
-                    if light[q] < min_threshold {
-                        let to = states[q];
-                        let damp = (to & 0xF).max(1) as u8;
-                        if level > light[q] + damp {
-                            if block_masks[from_row + (to >> 4) as usize] & (1 << $d) == 0 {
-                                light[q] = level - damp;
-                                queue.push(q as u32);
+            let x = col - z * W;
+            macro_rules! step {
+                ($d:expr, $qcol:expr, $qy:expr) => {{
+                    let (qcol, qy) = ($qcol, $qy);
+                    // The light a neighbour gets is at most `level - 1`: only
+                    // worth having where it can still reach the centre.
+                    if min_threshold > dist[qcol] {
+                        let q = qcol * h + qy;
+                        if light[q] < min_threshold {
+                            let to = states[q];
+                            let damp = (to & 0xF).max(1) as u8;
+                            if level > light[q] + damp
+                                && block_masks[from_row + (to >> 4) as usize] & (1 << $d) == 0
+                            {
+                                let new = level - damp;
+                                light[q] = new;
+                                if new > dist[qcol] {
+                                    queue.push(at(qcol, qy));
+                                }
                             }
                         }
                     }
                 }};
             }
             if y > 0 {
-                step_neighbour!(0, p - W * W);
+                step!(0, col, y - 1);
             }
             if y + 1 < h {
-                step_neighbour!(1, p + W * W);
+                step!(1, col, y + 1);
             }
-            if z > 0 && present[col - W] {
-                step_neighbour!(2, p - W);
+            if z > 0 {
+                step!(2, col - W, y);
             }
-            if z + 1 < W && present[col + W] {
-                step_neighbour!(3, p + W);
+            if z + 1 < W {
+                step!(3, col + W, y);
             }
-            if x > 0 && present[col - 1] {
-                step_neighbour!(4, p - 1);
+            if x > 0 {
+                step!(4, col - 1, y);
             }
-            if x + 1 < W && present[col + 1] {
-                step_neighbour!(5, p + 1);
+            if x + 1 < W {
+                step!(5, col + 1, y);
             }
         }
     };
@@ -559,18 +654,13 @@ fn pack_lighting(
                 return Light::Uniform(open);
             }
             let mut data = Box::new([open; 4096]);
-            for ly in 0..16 {
-                let y = si * 16 + ly;
-                if y >= h {
-                    continue;
-                }
-                let y_offset = y * (W * W);
-                for lz in 0..16 {
-                    let p_row = y_offset + (16 + lz) * W + 16;
-                    let out_row = (ly << 8) | (lz << 4);
-                    for lx in 0..16 {
-                        let p = p_row + lx;
-                        data[out_row + lx] = sky[p] << 4 | block[p];
+            let rows = (h - si * 16).min(16);
+            for lz in 0..16 {
+                for lx in 0..16 {
+                    let p = ((16 + lz) * W + 16 + lx) * h + si * 16;
+                    let xz = lz << 4 | lx;
+                    for ly in 0..rows {
+                        data[ly << 8 | xz] = sky[p + ly] << 4 | block[p + ly];
                     }
                 }
             }
@@ -1188,6 +1278,114 @@ mod tests {
             3,
         )
     }
+    /// The column-layout, distance-pruned engine gives exactly the light of
+    /// the row-layout engine it replaced, on random terrain with caves,
+    /// overhangs, half faces, water-like and emitting blocks, and missing
+    /// neighbours.
+    #[test]
+    fn column_engine_matches_reference() {
+        let cell = |dampening, emission, faces: [u16; 6]| Cell {
+            dampening,
+            emission,
+            shaped: faces.iter().any(|f| *f != EMPTY),
+            faces,
+        };
+        let tables = LightTables::from_parts(
+            vec![
+                cell(0, 0, [EMPTY; 6]),
+                cell(15, 0, [FULL; 6]),
+                cell(0, 14, [EMPTY; 6]),
+                cell(0, 0, [FULL, EMPTY, 2, 2, 2, 2]),
+                cell(1, 0, [EMPTY; 6]),
+                cell(0, 15, [EMPTY; 6]),
+                cell(3, 0, [EMPTY; 6]),
+                cell(15, 7, [FULL; 6]),
+            ],
+            vec![false, true, false, true, true, true, false, true, false],
+            3,
+        );
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..24 {
+            let layout = crate::chunk::ColumnLayout::VANILLA;
+            let mut chunks: Vec<Option<Chunk>> = Vec::new();
+            for i in 0..9 {
+                // Some neighbours missing in a few rounds.
+                if i != 4 && round % 4 == 3 && rand() % 3 == 0 {
+                    chunks.push(None);
+                    continue;
+                }
+                let mut c = Chunk::with_layout(i as i32 % 3, i as i32 / 3, layout);
+                for z in 0..16 {
+                    for x in 0..16 {
+                        let top = 20 + (rand() % 60) as i32;
+                        for y in layout.min_y()..top {
+                            let r = rand() % 1000;
+                            let state = match r {
+                                0..=599 => STONE,
+                                600..=819 => 0,
+                                820..=869 => 4,
+                                870..=899 => 3,
+                                900..=919 => 6,
+                                920..=929 => 2,
+                                930..=934 => 5,
+                                935..=939 => 7,
+                                _ => STONE,
+                            };
+                            if state != 0 {
+                                c.set(x, y, z, state);
+                            }
+                        }
+                        // Overhangs high up.
+                        if rand() % 7 == 0 {
+                            c.set(x, top + 6 + (rand() % 20) as i32, z, STONE);
+                        }
+                    }
+                }
+                // A uniform emitting section and a uniform solid one.
+                if rand() % 3 == 0 {
+                    for i in 0..4096 {
+                        c.set(
+                            i & 15,
+                            layout.min_y() + 16 + (i >> 8) as i32,
+                            (i >> 4) & 15,
+                            5,
+                        );
+                    }
+                }
+                chunks.push(Some(c));
+            }
+            let region: [[Option<&Chunk>; 3]; 3] =
+                std::array::from_fn(|dz| std::array::from_fn(|dx| chunks[dz * 3 + dx].as_ref()));
+            for sky in [true, false] {
+                let mut a = LightScratch::new();
+                let new = light_chunk_with_scratch(&region, &tables, sky, &mut a);
+                let old = old_light_chunk(&region, &tables, sky);
+                assert_eq!(new.len(), old.len());
+                for (si, (n, o)) in new.iter().zip(&old).enumerate() {
+                    for i in 0..4096 {
+                        assert_eq!(
+                            n.get(i),
+                            o.get(i),
+                            "round {round} sky {sky} section {si} cell {i}"
+                        );
+                    }
+                }
+                // The scratch is reused: a second run gives the same light.
+                let again = light_chunk_with_scratch(&region, &tables, sky, &mut a);
+                for (n, o) in again.iter().zip(&old) {
+                    for i in 0..4096 {
+                        assert_eq!(n.get(i), o.get(i));
+                    }
+                }
+            }
+        }
+    }
     fn world(edit: impl Fn(&mut Chunk)) -> HashMap<(i32, i32), Arc<Chunk>> {
         world_of(crate::chunk::ColumnLayout::VANILLA, edit)
     }
@@ -1589,6 +1787,7 @@ mod tests {
             match light {
                 Light::Full(data) => data.as_ptr(),
                 Light::Sky(layer, _) | Light::Block(_, layer) => layer.as_ptr(),
+                Light::Deflated(bytes) => bytes.as_ptr(),
                 Light::Uniform(_) => panic!("torch light varies"),
             }
         };
@@ -1848,7 +2047,10 @@ mod tests {
         let mut old = fixture.clone();
         let mut new = fixture.clone();
         baseline_apply(&mut old, baseline_pack(&fixture, h, &sky, &block));
-        apply_lighting(&mut new, pack_lighting(SECTIONS, h, &sky, &block, true));
+        apply_lighting(
+            &mut new,
+            pack_lighting_rows(SECTIONS, h, &sky, &block, true),
+        );
         for (a, b) in old.sections.iter().zip(&new.sections) {
             for i in 0..4096 {
                 assert_eq!(a.light(i), b.light(i));
@@ -1865,14 +2067,17 @@ mod tests {
                     let mut current = fixture.clone();
                     let held = shared.then(|| current.clone());
                     // Warm up and detach for the uniquely-owned scenario.
-                    apply_lighting(&mut current, pack_lighting(SECTIONS, h, &sky, &block, true));
+                    apply_lighting(
+                        &mut current,
+                        pack_lighting_rows(SECTIONS, h, &sky, &block, true),
+                    );
                     let started = Instant::now();
                     for _ in 0..500 {
                         let retained = shared.then(|| current.clone());
                         if optimized {
                             apply_lighting(
                                 black_box(&mut current),
-                                pack_lighting(
+                                pack_lighting_rows(
                                     SECTIONS,
                                     h,
                                     black_box(&sky),
@@ -2160,7 +2365,7 @@ mod tests {
         };
         spread(&mut sky, &mut sky_queue);
         spread(&mut block, &mut queue);
-        pack_lighting(sections, h, &sky, &block, sky_light)
+        pack_lighting_rows(sections, h, &sky, &block, sky_light)
     }
 
     #[test]
@@ -2281,4 +2486,39 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+fn pack_lighting_rows(
+    sections: usize,
+    h: usize,
+    sky: &[u8],
+    block: &[u8],
+    sky_light: bool,
+) -> Vec<Light> {
+    let open = if sky_light { 0xF0 } else { 0x00 };
+    (0..sections)
+        .map(|si| {
+            if si * 16 >= h {
+                return Light::Uniform(open);
+            }
+            let mut data = Box::new([open; 4096]);
+            for ly in 0..16 {
+                let y = si * 16 + ly;
+                if y >= h {
+                    continue;
+                }
+                let y_offset = y * (W * W);
+                for lz in 0..16 {
+                    let p_row = y_offset + (16 + lz) * W + 16;
+                    let out_row = (ly << 8) | (lz << 4);
+                    for lx in 0..16 {
+                        let p = p_row + lx;
+                        data[out_row + lx] = sky[p] << 4 | block[p];
+                    }
+                }
+            }
+            Light::packed(data)
+        })
+        .collect()
 }
