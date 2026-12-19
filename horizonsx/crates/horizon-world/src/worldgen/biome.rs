@@ -148,6 +148,6 @@ impl<'a> BiomeResolver<'a> {
         quart: [i32; 3],
     ) -> Result<&'a str, BiomeError> {
         let target = volume.target(quart).ok_or(BiomeError::OutsideVolume)?;
-        Ok(self.search.find(target)?.as_str())
+        Ok(self.search.find_prepared(target, quart)?.as_str())
     }
 }

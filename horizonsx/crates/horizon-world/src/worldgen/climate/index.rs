@@ -209,6 +209,7 @@ pub struct ClimateIndex<T> {
     links: Vec<(u32, u32)>,
     /// This index among every one built in the process (a worker's memo's key).
     id: u64,
+    groups: Option<DepthGroups>,
 }
 impl<T> ClimateIndex<T> {
     pub fn new(entries: Vec<(ParameterPoint, T)>) -> Result<Self, IndexError> {
@@ -253,9 +254,11 @@ impl<T> ClimateIndex<T> {
             });
         }
         static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let spaces: Vec<_> = order.iter().map(|id| nodes[*id].space).collect();
         Ok(Self {
             entries,
-            spaces: order.iter().map(|id| nodes[*id].space).collect(),
+            groups: DepthGroups::new(&spaces, &links),
+            spaces,
             links,
             id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
@@ -267,6 +270,7 @@ impl<T> ClimateIndex<T> {
         ClimateSearch {
             index: self,
             last: None,
+            columns: None,
         }
     }
     /// Vanilla's separate reference path: ties retain input-list order and do
@@ -333,10 +337,111 @@ impl<T> ClimateIndex<T> {
 pub struct ClimateSearch<'a, T> {
     index: &'a ClimateIndex<T>,
     last: Option<usize>,
+    columns: Option<Box<[Option<Winners>; 16]>>,
 }
 /// The depth's place among a target's parameters: the only one that changes up a
 /// column of quarts, the others being the column's (2D noises).
 const DEPTH: usize = 4;
+const GROUPS: usize = u8::BITS as usize;
+// Seven squared differences of at most 2 * GROUP_LIMIT fit in an i64.
+// Outside that range keep vanilla's wrapping distances and tree pruning.
+const GROUP_LIMIT: i64 = 500_000_000;
+
+#[derive(Debug)]
+struct DepthGroups {
+    intervals: Vec<Parameter>,
+    /// For each subtree, which depth intervals its leaves use.
+    masks: Vec<u8>,
+}
+impl DepthGroups {
+    fn new(spaces: &[[Parameter; 7]], links: &[(u32, u32)]) -> Option<Self> {
+        let mut intervals = Vec::new();
+        let mut masks = vec![0; links.len()];
+        for (i, &(first, count)) in links.iter().enumerate().rev() {
+            if count == 0 {
+                let space = &spaces[i];
+                if space
+                    .iter()
+                    .any(|p| p.min < -GROUP_LIMIT || p.max > GROUP_LIMIT || p.min > p.max)
+                {
+                    return None;
+                }
+                let depth = space[DEPTH];
+                let group = intervals
+                    .iter()
+                    .position(|d| *d == depth)
+                    .unwrap_or_else(|| {
+                        intervals.push(depth);
+                        intervals.len() - 1
+                    });
+                if group >= GROUPS {
+                    return None;
+                }
+                masks[i] = 1 << group;
+            } else {
+                for child in first..first + count {
+                    masks[i] |= masks[child as usize];
+                }
+            }
+        }
+        Some(Self { intervals, masks })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Candidate {
+    partial: i64,
+    node: u32,
+    order: u32,
+}
+#[derive(Debug)]
+struct Winners {
+    key: [i64; 6],
+    candidates: [Candidate; GROUPS],
+}
+
+impl<T> ClimateIndex<T> {
+    /// The depth term is identical for all leaves of a group. Walk the
+    /// original tree once for the other six terms, pruning a branch only
+    /// if no group below it can improve. Number improvements in traversal
+    /// order so ties across groups still pick the first leaf visited.
+    fn collect_winners(
+        &self,
+        groups: &DepthGroups,
+        values: &[i64; 7],
+        node: usize,
+        winners: &mut [Candidate; GROUPS],
+        order: &mut u32,
+    ) {
+        let (first, count) = self.links[node];
+        let mut mask = groups.masks[node];
+        let mut partial = 0;
+        for i in [0, 1, 2, 3, 5, 6] {
+            let d = self.spaces[node][i].distance(values[i]);
+            partial += d * d;
+        }
+        // Visit children in tree order. A later equal distance never wins.
+        while mask != 0 {
+            let group = mask.trailing_zeros() as usize;
+            if partial < winners[group].partial {
+                if count == 0 {
+                    winners[group] = Candidate {
+                        partial,
+                        node: node as u32,
+                        order: *order,
+                    };
+                    *order += 1;
+                } else {
+                    for child in first..first + count {
+                        self.collect_winners(groups, values, child as usize, winners, order);
+                    }
+                }
+                break;
+            }
+            mask &= mask - 1;
+        }
+    }
+}
 /// Columns a worker keeps node distances for, and nodes per column (both powers of 2).
 const MEMO_COLUMNS: usize = 32;
 const MEMO_NODES: usize = 256;
@@ -362,7 +467,9 @@ pub(crate) fn release_memo() {
     MEMO.with_borrow_mut(|memo| *memo = None);
 }
 fn column_key(values: &[i64; 7]) -> [i64; 6] {
-    [values[0], values[1], values[2], values[3], values[5], values[6]]
+    [
+        values[0], values[1], values[2], values[3], values[5], values[6],
+    ]
 }
 impl ColumnMemo {
     fn distance(&mut self, node: usize, space: &[Parameter; 7], values: &[i64; 7]) -> i64 {
@@ -417,7 +524,11 @@ impl<T> ClimateIndex<T> {
         best.ok_or(IndexError::NoResult)
     }
     /// `search` from the root, through this thread's memo of the target's column.
-    fn search_column(&self, values: &[i64; 7], previous: Option<usize>) -> Result<usize, IndexError> {
+    fn search_column(
+        &self,
+        values: &[i64; 7],
+        previous: Option<usize>,
+    ) -> Result<usize, IndexError> {
         if self.spaces.len() > u32::MAX as usize {
             return self.search(0, values, previous);
         }
@@ -450,12 +561,139 @@ impl<T> ClimateIndex<T> {
     }
 }
 impl<'a, T> ClimateSearch<'a, T> {
+    /// A prepared chunk has 4x4 quart columns, each sampled many times.
+    /// Reuse the nearest leaf for each depth interval while all other
+    /// coordinates match. Custom climates with many intervals or wrapping
+    /// arithmetic keep the general search.
+    pub(crate) fn find_prepared(
+        &mut self,
+        target: TargetPoint,
+        quart: [i32; 3],
+    ) -> Result<&'a T, IndexError> {
+        let values = target.parameters();
+        let Some(groups) = &self.index.groups else {
+            return self.find(target);
+        };
+        if values
+            .iter()
+            .any(|&v| !(-GROUP_LIMIT..=GROUP_LIMIT).contains(&v))
+        {
+            return self.find(target);
+        }
+        let key = column_key(&values);
+        let columns = self
+            .columns
+            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+        let slot = &mut columns[((quart[0] & 3) * 4 + (quart[2] & 3)) as usize];
+        let column = match slot {
+            Some(c) if c.key == key => c,
+            _ => {
+                let mut candidates = [Candidate {
+                    partial: i64::MAX,
+                    node: 0,
+                    order: 0,
+                }; GROUPS];
+                self.index
+                    .collect_winners(groups, &values, 0, &mut candidates, &mut 0);
+                slot.insert(Winners { key, candidates })
+            }
+        };
+        let mut best = (i64::MAX, 0, 0);
+        for (p, c) in groups.intervals.iter().zip(&column.candidates) {
+            let d = p.distance(values[DEPTH]);
+            best = best.min((c.partial + d * d, c.order, c.node as usize));
+        }
+        // A tied previous result wins, even if it came from another column.
+        let mut result = best.2;
+        if let Some(last) = self.last
+            && last != result
+            && distance(&self.index.spaces[last], &values) == best.0
+        {
+            result = last;
+        }
+        Ok(self.select(result))
+    }
     pub fn find(&mut self, target: TargetPoint) -> Result<&'a T, IndexError> {
         let result = self.index.search_column(&target.parameters(), self.last)?;
+        Ok(self.select(result))
+    }
+    fn select(&mut self, result: usize) -> &'a T {
         self.last = Some(result);
         let (entry, 0) = self.index.links[result] else {
             unreachable!("search returns a leaf");
         };
-        Ok(&self.index.entries[entry as usize].1)
+        &self.index.entries[entry as usize].1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn climate(x: i64, depth: Parameter) -> ParameterPoint {
+        let mut coordinates = [Parameter::new(0, 0); 6];
+        coordinates[0] = Parameter::new(x, x);
+        coordinates[DEPTH] = depth;
+        ParameterPoint {
+            coordinates,
+            offset: 0,
+        }
+    }
+
+    fn target(x: i64, depth: i64) -> TargetPoint {
+        let mut t = TargetPoint::from_values([0.; 6]);
+        t.temperature = x;
+        t.depth = depth;
+        t
+    }
+
+    #[test]
+    fn prepared_search_keeps_previous_ties_and_rechecks_changed_columns() {
+        let low = Parameter::new(0, 0);
+        let high = Parameter::new(10, 10);
+        let index = ClimateIndex::with_branching(
+            vec![
+                (climate(0, low), 0),
+                (climate(0, high), 1),
+                (climate(10, low), 2),
+                (climate(10, high), 3),
+            ],
+            2,
+        )
+        .unwrap();
+        let mut search = index.searcher();
+        for (x, y, expected) in [(10, 10, 3), (5, 5, 3), (0, 0, 0), (5, 5, 0), (10, 0, 2)] {
+            assert_eq!(
+                *search.find_prepared(target(x, y), [-1, 0, -4]).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn prepared_columns_match_tree_order_at_boundaries_and_on_custom_climates() {
+        for groups in [1, 4, GROUPS, GROUPS + 1] {
+            let entries = (0..117)
+                .map(|i| {
+                    let d = (i % groups) as i64 * 3;
+                    (climate(i as i64 % 11, Parameter::new(d, d + 1)), i)
+                })
+                .collect();
+            let index = ClimateIndex::with_branching(entries, 5).unwrap();
+            let mut search = index.searcher();
+            let mut last = None;
+            for x in [-2, 3, 5, 7, 100, i64::MAX, i64::MIN, 3] {
+                for y in -8..48 {
+                    let t = target(x, y);
+                    let leaf = index.search(0, &t.parameters(), last).unwrap();
+                    let expected = index.links[leaf].0 as usize;
+                    assert_eq!(
+                        *search.find_prepared(t, [x as i32, y as i32, 1]).unwrap(),
+                        expected
+                    );
+                    last = Some(leaf);
+                }
+            }
+        }
     }
 }
