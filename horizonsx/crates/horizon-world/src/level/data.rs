@@ -22,6 +22,8 @@ use std::{
 };
 #[path = "data/cache.rs"]
 mod cache;
+#[path = "data/gameplay.rs"]
+pub mod gameplay;
 pub(super) use cache::set_dir as set_cache_dir;
 
 /// Per-state flags read from vanilla accessors over an empty level.
@@ -592,8 +594,7 @@ fn fail(message: &str) -> io::Error {
     invalid(message)
 }
 
-/// From the file's bytes in memory: several times faster than through a
-/// reader on gameplay-facts.json (55 MB), which a first start parses.
+/// Read the smaller untyped resource bundles.
 fn read_json(path: &Path) -> io::Result<Value> {
     serde_json::from_slice(&fs::read(path)?).map_err(|e| invalid(e.to_string()))
 }
@@ -682,11 +683,13 @@ fn build_with_behaviour_json(
     root: &Path,
     behaviour: &Value,
 ) -> io::Result<Behaviours> {
-    let gameplay = read_json(&root.join("gameplay-facts.json"))?;
-    let gameplay_states = gameplay["states"]
-        .as_array()
+    // World generation can get here before the client has built its
+    // behaviour cache. Avoid a full JSON tree for every state's geometry.
+    let bytes = fs::read(root.join("gameplay-facts.json"))?;
+    let states = gameplay::decode(&bytes)
+        .map_err(|e| invalid(e.to_string()))?
         .ok_or_else(|| fail("missing gameplay states"))?;
-    build_with_gameplay(registry, root, behaviour, gameplay_states)
+    build_with_gameplay(registry, root, behaviour, &states)
 }
 
 fn build_with_gameplay<G: GameplayStateSource>(

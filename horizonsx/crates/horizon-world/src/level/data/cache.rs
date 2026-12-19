@@ -827,6 +827,33 @@ mod tests {
         Some(FixtureDir(dir))
     }
 
+    /// The previous fallback held the entire gameplay JSON tree. Compare
+    /// all resolved fields, including sounds and the defaults of each block.
+    #[test]
+    fn compact_gameplay_reader_matches_all_resolved_fields() {
+        let Some(root) = fixture() else {
+            return;
+        };
+        let dir = &root.0;
+        let registry = super::super::load_registry(dir).unwrap();
+        let reference = {
+            let blocks = super::super::read_json(&dir.join("block-behaviours.json")).unwrap();
+            let full = super::super::read_json(&dir.join("gameplay-facts.json")).unwrap();
+            super::super::build_with_gameplay(
+                &registry,
+                dir,
+                &blocks,
+                full["states"].as_array().unwrap(),
+            )
+            .unwrap()
+        };
+        let compact = super::super::load_uncached(&registry, dir).unwrap();
+        assert_eq!(
+            serde_json::to_value(Snapshot::capture(&reference)).unwrap(),
+            serde_json::to_value(Snapshot::capture(&compact)).unwrap()
+        );
+    }
+
     #[test]
     fn resolved_snapshot_roundtrips_all_fields() {
         let Some(root) = fixture() else {

@@ -4,7 +4,7 @@ mod decode;
 mod snapshot;
 use crate::Result;
 use horizon_world::{
-    level::{Behaviours, GameplayStateSource},
+    level::{Behaviours, GameplayStateSource, data::gameplay},
     registry::{BlockRegistry, BlockStateId},
 };
 use serde_json::Value;
@@ -127,7 +127,7 @@ pub struct GameplayProjection {
 }
 
 impl GameplayProjection {
-    fn from_entry(entry: &decode::Entry<'_>, strings: &mut HashMap<String, Arc<str>>) -> Self {
+    fn from_entry(entry: &gameplay::Entry<'_>, strings: &mut HashMap<String, Arc<str>>) -> Self {
         fn intern(strings: &mut HashMap<String, Arc<str>>, value: &str) -> Arc<str> {
             if let Some(existing) = strings.get(value) {
                 return Arc::clone(existing);
@@ -295,23 +295,10 @@ impl BlockFacts {
         root: &Path,
         registry: &BlockRegistry,
         behaviours: &Value,
-        callback: impl FnOnce(&[decode::Entry<'_>]) -> Result<T>,
+        callback: impl FnOnce(&[gameplay::Entry<'_>]) -> Result<T>,
     ) -> Result<(Self, T)> {
         let bytes = fs::read(root.join("gameplay-facts.json"))?;
-        // The validation pass (the original loader's JSON errors) beside the typed decode, not before it: on a good
-        // file it only cost boot time (53 MB read twice in a row). Its error still comes first.
-        let (valid, raw) = std::thread::scope(|scope| {
-            let valid = scope.spawn(|| serde_json::from_slice::<decode::Validate>(&bytes).map(|_| ()));
-            let raw = serde_json::from_slice::<decode::Gameplay<'_>>(&bytes);
-            (valid.join().unwrap_or_else(|e| std::panic::resume_unwind(e)), raw)
-        });
-        valid?;
-        let raw: decode::Gameplay<'_> = raw?;
-        let entries = raw
-            .states
-            .0
-            .as_ref()
-            .ok_or("missing gameplay state facts")?;
+        let entries = gameplay::decode(&bytes)?.ok_or("missing gameplay state facts")?;
         if entries.len() != registry.len() {
             return Err("gameplay facts do not match the block registry".into());
         }
@@ -452,7 +439,7 @@ impl BlockFacts {
                     .ok_or("missing block behaviour class chain")?,
             });
         }
-        let extra = callback(entries)?;
+        let extra = callback(&entries)?;
         Ok((
             Self {
                 states,
@@ -471,58 +458,5 @@ impl BlockFacts {
             &*self.states[id.0 as usize].name,
             "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
         )
-    }
-}
-
-impl GameplayStateSource for decode::Entry<'_> {
-    fn flag(&self, name: &str) -> bool {
-        match name {
-            "replaceable" => self.replaceable,
-            "random_ticks" => self.random_ticks,
-            "solid_render" => self.solid_render,
-            "liquid" => self.liquid,
-            "block_entity" => self.block_entity,
-            "ignited_by_lava" => self.ignited_by_lava,
-            "can_occlude" => self.can_occlude,
-            "full_collision" => self.full_collision,
-            "skylight_down" => self.skylight_down,
-            "requires_tool" => self.requires_tool,
-            "shape_occlusion" => self.shape_occlusion,
-            _ => false,
-        }
-    }
-    fn unsigned(&self, name: &str) -> u64 {
-        match name {
-            "emission" => self.emission.as_u64().unwrap_or(0),
-            "dampening" => self.dampening.as_u64().unwrap_or(0),
-            _ => 0,
-        }
-    }
-    fn number(&self, name: &str) -> f64 {
-        match name {
-            "hardness" => self.hardness.as_f64().unwrap_or(0.0),
-            _ => 0.0,
-        }
-    }
-    fn text(&self, name: &str) -> &str {
-        match name {
-            "push" => self.push.as_deref().unwrap_or(""),
-            _ => "",
-        }
-    }
-    fn sound_number(&self, name: &str) -> f64 {
-        match name {
-            "volume" => self.sound.volume,
-            "pitch" => self.sound.pitch,
-            _ => 1.0,
-        }
-    }
-    fn sound_id(&self, name: &str) -> &str {
-        match name {
-            "place" => self.sound.place.id.as_deref().unwrap_or(""),
-            "break" => self.sound.r#break.id.as_deref().unwrap_or(""),
-            "fall" => self.sound.fall.id.as_deref().unwrap_or(""),
-            _ => "",
-        }
     }
 }
