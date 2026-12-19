@@ -3,7 +3,8 @@
 
 Pass --horizon for each HorizonX build, --calcite for each optional comparison.
 Use a prepared --resources directory and your existing accepted --eula file.
-The two engines select the same chunks. Output is one JSON object per run.
+The two engines select the same chunks. To measure a multiplayer load instead,
+pass --client with a protocol-compatible Horizon client. Output is JSON lines.
 """
 import argparse
 from collections import deque
@@ -16,6 +17,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -46,20 +48,120 @@ def verify_saved(world, center, radius):
     return len(cols) ** 2
 
 
-def measure(args, root, engine, exe, workers):
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+def fresh_env(root):
     env = dict(os.environ, HORIZON_NO_AUDIO="1", HORIZON_LAUNCHER_NO_SELF_UPDATE="1",
                HORIZON_NO_DISCORD="1", HORIZON_TELEMETRY_URL="off")
     for key in ("HORIZON_HOME", "HORIZON_LAUNCHER_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"):
         (root / key).mkdir()
         env[key] = str(root / key)
+    return env
+
+
+def view_load(args, root, port):
+    """Join from a running title screen. Include meshing and uploads, exclude boot."""
+    tools = str(Path(__file__).resolve().parents[1])
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    from perf_bench import Control, poll, read_line
+
+    root.mkdir()
+    env = fresh_env(root)
+    env["HORIZON_WORKERS"] = str(args.client_workers)
+    endpoint = root / "control.json"
+    control = Control(endpoint)
+    (root / "horizon-graphics.txt").write_text(f"workers:{args.client_workers}\n", encoding="utf8")
+    (root / "options.txt").write_text(
+        "enableVsync:false\nmaxFps:260\nrenderDistance:32\nsimulationDistance:10\n", encoding="utf8"
+    )
+    command = [str(args.client), "--game-dir", str(root), "--resources", str(args.resources),
+               "--offscreen", "--server-thread", "--no-pause", "--render-distance", "32",
+               "--width", "1280", "--height", "720", "--control-socket", str(endpoint)]
+    with (root / "client.log").open("w", encoding="utf8") as log:
+        client = subprocess.Popen(command, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        deadline = time.monotonic() + args.timeout
+        while not endpoint.is_file():
+            if client.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError("Client exited or timed out before opening control endpoint")
+            time.sleep(0.05)
+        poll(control, lambda s: s.get("screen") == "title" and s.get("renderer"), args.timeout)
+        # Keep a single control connection for polling across frames.
+        with control.connect(30) as connection:
+            def request(line):
+                connection.sendall((line + "\n").encode())
+                result = json.loads(read_line(connection))
+                if "error" in result:
+                    raise RuntimeError(result["error"])
+                return result
+
+            time.sleep(0.7)
+            target = 3725
+            marks = {}
+            ready = None
+            start = time.monotonic()
+            request(f"connect 127.0.0.1:{port} TerrainBench")
+            while time.monotonic() - start < args.timeout:
+                status = request("status")
+                elapsed = time.monotonic() - start
+                if status.get("screen") == "disconnected":
+                    detail = (root / "client.log").read_text(encoding="utf8", errors="replace")
+                    raise RuntimeError("Client disconnected\n" + detail[-600:])
+                count = status.get("chunks", 0)
+                server = status.get("server") or {}
+                if server.get("decode_errors") or count > target:
+                    raise ValueError("Unexpected view size or failed packet decode")
+                for n in (1, 1863, 3353, target):
+                    if count >= n:
+                        marks.setdefault(n, elapsed)
+                renderer = status.get("renderer") or {}
+                if (server.get("loaded") and count == target and status.get("player")
+                        and status["pending_chunks"] == status["pending_uploads"] == 0
+                        and status["streaming"]["meshing"] == 0 and renderer.get("resident_sections", 0)):
+                    # Confirm that the view holds after the first empty queues.
+                    # Random ticks can still remesh sections after the load.
+                    if ready is None:
+                        ready = elapsed, status["meshed_sections"], renderer["resident_sections"]
+                    if elapsed - ready[0] >= 0.55:
+                        break
+                elif count < target:
+                    ready = None
+                time.sleep(0.025)
+            else:
+                raise TimeoutError(f"View did not finish loading. Last counts reached: {marks}")
+        seconds, meshes, resident = ready
+        position = status["player"]["position"]
+        if status["render_distance"] != 32 or any(int(position[i] // 16) != 0 for i in (0, 2)):
+            raise ValueError(f"Expected distance 32 in chunk 0,0. Got {status['render_distance']} at {position}")
+        result = dict(client=str(args.client), client_workers=args.client_workers, view=32, chunks=target,
+                      first_s=marks[1], half_s=marks[1863], ninety_s=marks[3353], received_s=marks[target],
+                      seconds=seconds, chunks_s=target / seconds, meshes=meshes, resident_sections=resident,
+                      position=position, gpu=renderer["gpu"], backend=renderer["backend"], size=renderer["size"])
+    finally:
+        if client.poll() is None:
+            try:
+                control("quit", timeout=10)
+                client.wait(timeout=30)
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+                if client.poll() is None:
+                    client.kill()
+                    client.wait()
+    if client.returncode:
+        raise RuntimeError(f"Client exited with {client.returncode}")
+    return result
+
+
+def measure(args, root, engine, exe, workers):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env = fresh_env(root)
     shutil.copyfile(args.eula, root / "eula.txt")
     properties = [
         "server-ip=127.0.0.1", f"server-port={port}", "online-mode=false",
+        "white-list=false", "enforce-whitelist=false", "allow-flight=true", "spawn-protection=0",
         f"level-seed={args.seed}", "level-name=world", "level-type=minecraft:normal",
-        "generate-structures=true", "view-distance=10", "simulation-distance=10",
+        "generate-structures=true", f"view-distance={32 if args.client else 10}", "simulation-distance=10",
         "pause-when-empty-seconds=0", "sync-chunk-writes=false",
     ]
     command = [str(exe)]
@@ -131,8 +233,14 @@ def measure(args, root, engine, exe, workers):
     reader.start()
     try:
         until(r"Done \(")
-        generate(0, args.warmup)
-        result = generate(args.center, args.radius)
+        if args.client:
+            proc.stdin.write("gamerule minecraft:respawn_radius 0\nsetworldspawn 0 93 0\nlist\n")
+            proc.stdin.flush()
+            until(r"players online")
+            result = view_load(args, root / "client", port)
+        else:
+            generate(0, args.warmup)
+            result = generate(args.center, args.radius)
     finally:
         stop = time.monotonic()
         if proc.poll() is None:
@@ -149,15 +257,18 @@ def measure(args, root, engine, exe, workers):
     if proc.returncode:
         raise RuntimeError(f"{exe} returned {proc.returncode} on shutdown")
     result["shutdown_s"] = time.monotonic() - stop
-    result["saved"] = verify_saved(root / "world", args.center, args.radius)
-    return dict(engine=engine, exe=str(exe), workers=workers, seed=args.seed, center=args.center,
-                radius=args.radius, warmup=args.warmup, **result)
+    if not args.client:
+        result.update(center=args.center, radius=args.radius, warmup=args.warmup,
+                      saved=verify_saved(root / "world", args.center, args.radius))
+    return dict(engine=engine, exe=str(exe), workers=workers, seed=args.seed, **result)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--horizon", action="append", type=Path, required=True)
     parser.add_argument("--calcite", action="append", type=Path, default=[])
+    parser.add_argument("--client", type=Path, help="time a full RD32 view on a compatible Horizon client")
+    parser.add_argument("--client-workers", type=int, default=8)
     parser.add_argument("--resources", type=Path, required=True)
     parser.add_argument("--eula", type=Path, required=True)
     parser.add_argument("--workers", type=int, nargs="+", default=[1, 8, 16])
@@ -169,9 +280,11 @@ def main():
     parser.add_argument("--timeout", type=float, default=900, help="seconds per stage")
     args = parser.parse_args()
     args.resources = args.resources.resolve(strict=True)
-    if min(args.repeats, args.radius, args.warmup, args.timeout, *args.workers) <= 0:
+    if args.client:
+        args.client = args.client.resolve(strict=True)
+    if min(args.repeats, args.radius, args.warmup, args.timeout, args.client_workers, *args.workers) <= 0:
         parser.error("counts, radii and timeout must be positive")
-    if abs(args.center) <= args.warmup + args.radius + 8:
+    if not args.client and abs(args.center) <= args.warmup + args.radius + 8:
         parser.error("measured and warmup generation areas must be disjoint")
     engines = [(kind, exe.resolve(strict=True)) for kind in ("horizon", "calcite")
                for exe in getattr(args, kind)]
