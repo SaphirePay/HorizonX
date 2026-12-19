@@ -400,6 +400,8 @@ where
                 (lz - 1).max(0),
             )?);
             worker.update_xz(x, z, gx, gz);
+            let variants =
+                worker.column_variants(&variants, x, z, write_min_y, top.min(write_max_y));
             let mut above = 0i32;
             let mut water = i32::MIN;
             let mut bottom = i32::MAX;
@@ -451,6 +453,21 @@ where
                         let mut low = bottom.max(write_min_y).max(slot.band_low);
                         if is_above {
                             low = low.max(surface.unwrap_or(i32::MIN));
+                        }
+                        if let Some(gate) = slot.gate
+                            && gate.densities.is_empty()
+                            && low < y
+                        {
+                            let extra = (y - low) as usize;
+                            budget = budget
+                                .checked_sub(extra)
+                                .ok_or(SurfaceError::IterationLimit)?;
+                            if let Some(state) = gate.then {
+                                column.set_run(low, y, state)?;
+                            }
+                            above = above.wrapping_add(extra as i32);
+                            y = low.wrapping_sub(1);
+                            continue;
                         }
                         if let Some(gate) = slot.gate
                             && low < y

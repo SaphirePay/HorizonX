@@ -220,11 +220,12 @@ where
     /// with what can no longer produce a block, and a sequence stops at its
     /// first child that always produces one. For every position the facts
     /// cover it gives the block the whole rule gives.
-    fn specialize(&self, facts: Facts) -> Self {
+    fn specialize(&self, facts: Facts, veins: bool) -> Self {
         match self {
             Self::Empty => Self::Empty,
             Self::Block(block) => Self::Block(*block),
             Self::Bandlands => Self::Bandlands,
+            Self::OreVein { .. } if !veins => Self::Empty,
             Self::OreVein {
                 blocks,
                 raw_ore_chance,
@@ -238,8 +239,8 @@ where
             },
             Self::Condition { condition, rule } => match condition.decided(facts) {
                 Some(false) => Self::Empty,
-                Some(true) => rule.specialize(facts),
-                None => match rule.specialize(facts) {
+                Some(true) => rule.specialize(facts, veins),
+                None => match rule.specialize(facts, true) {
                     Self::Empty => Self::Empty,
                     rule => Self::Condition {
                         condition: condition.clone(),
@@ -250,7 +251,7 @@ where
             Self::Sequence(children) => {
                 let mut result = Vec::new();
                 for child in children {
-                    let child = child.specialize(facts);
+                    let child = child.specialize(facts, veins);
                     if matches!(child, Self::Empty) {
                         continue;
                     }
@@ -303,17 +304,18 @@ where
             Self::Empty | Self::OreVein { .. } | Self::Condition { .. } => false,
         }
     }
-    fn inputs(&self, gradients: &mut Vec<(i32, i32)>, surface: &mut bool) {
+    fn inputs(&self, gradients: &mut Vec<(i32, i32)>, surface: &mut bool, ores: &mut Vec<usize>) {
         match self {
             Self::Condition { condition, rule } => {
                 condition.inputs(gradients, surface);
-                rule.inputs(gradients, surface);
+                rule.inputs(gradients, surface, ores);
             }
             Self::Sequence(children) => {
                 for child in children {
-                    child.inputs(gradients, surface);
+                    child.inputs(gradients, surface, ores);
                 }
             }
+            Self::OreVein { densities, .. } => ores.push(densities[0]),
             _ => {}
         }
     }
@@ -331,6 +333,8 @@ pub struct SurfaceVariants {
     /// Each variant's ore gate (`CompiledRule::ore_gate`), beside `rules`.
     gates: Vec<Option<OreGate>>,
     pub surface: bool,
+    /// The same rules without ore tests, for columns where no vein can start.
+    without_veins: Option<(Vec<usize>, Box<Self>)>,
 }
 /// A variant rule made only of ore veins and blocks (`CompiledRule::ore_gate`):
 /// where every density of `densities` is at most 0 at a block, the rule gives
@@ -389,7 +393,8 @@ where
             .get(index)
             .ok_or(MaterialRuleError::UnknownRule)?;
         let (mut gradients, mut surface) = (Vec::new(), false);
-        rule.inputs(&mut gradients, &mut surface);
+        let mut ores = Vec::new();
+        rule.inputs(&mut gradients, &mut surface, &mut ores);
         // A gradient is true at and below `low`, random between, false at
         // and above `high`: it is decided within each band these bound.
         let mut starts: Vec<i32> = gradients
@@ -398,6 +403,52 @@ where
             .collect();
         starts.sort_unstable();
         starts.dedup();
+        let without_veins = (!ores.is_empty()).then(|| {
+            let plain = self.add_variants(index, starts.clone(), surface, false);
+            (ores, Box::new(plain))
+        });
+        let mut full = self.add_variants(index, starts, surface, true);
+        full.without_veins = without_veins;
+        Ok(full)
+    }
+
+    /// Densities are evaluated in the usual order when the rule is bound.
+    /// A column may only skip an ore test if every position it could read
+    /// is in that buffer and would return immediately, before any RNG draw.
+    pub(crate) fn column_variants<'a>(
+        &self,
+        variants: &'a SurfaceVariants,
+        x: i32,
+        z: i32,
+        lo: i32,
+        hi: i32,
+    ) -> &'a SurfaceVariants {
+        if let Some((ores, plain)) = &variants.without_veins
+            && ores.iter().all(|&ore| {
+                let Some((values, first)) = self.context.surface.density_column(ore, x, z) else {
+                    return false;
+                };
+                if lo < first || hi < lo || hi >= first.saturating_add(values.len() as i32) {
+                    return false;
+                }
+                values[(lo - first) as usize..=(hi - first) as usize]
+                    .iter()
+                    .fold(true, |ok, &v| ok & (v <= 0.0))
+            })
+        {
+            plain
+        } else {
+            variants
+        }
+    }
+
+    fn add_variants(
+        &mut self,
+        index: usize,
+        starts: Vec<i32>,
+        surface: bool,
+        veins: bool,
+    ) -> SurfaceVariants {
         let mut variants = Vec::new();
         for band in 0..=starts.len() {
             let low = if band == 0 {
@@ -417,7 +468,7 @@ where
                     high,
                     above_surface,
                 };
-                variants.push(self.rules[index].specialize(facts));
+                variants.push(self.rules[index].specialize(facts, veins));
             }
         }
         let gates = variants
@@ -432,12 +483,13 @@ where
             .collect();
         let first = self.rules.len();
         self.rules.extend(variants);
-        Ok(SurfaceVariants {
+        SurfaceVariants {
             starts,
             rules: (first..self.rules.len()).collect(),
             gates,
             surface,
-        })
+            without_veins: None,
+        }
     }
 }
 impl<R: RandomSource, T: MaterialSurfaceQueries> MaterialConditions<R, MaterialDensitySources<T>> {

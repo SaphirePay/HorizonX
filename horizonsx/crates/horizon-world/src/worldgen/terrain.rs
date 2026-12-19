@@ -792,7 +792,6 @@ fn fill_noise_from<B: TerrainBlockStates>(
         if scratch.len() < size {
             scratch.resize(size, 0.0);
         }
-        scratch[..size].fill(0.0);
         fill_noise_inner(
             chunk,
             volume,
@@ -840,7 +839,7 @@ fn fill_noise_inner<B: TerrainBlockStates>(
     if let Some(masks) = solid {
         // Tile by tile: proven layers are 1 (above 0: the default block), the
         // runs of layers between them sampled each on its own from a layer's
-        // first block (a cell's first corner), and above the proven air -1.
+        // first block (a cell's first corner). Omit the proven air above.
         let proven = (below_air / TILE_LAYER as usize).min(64);
         let is_proven = |mask: u64, y: usize| {
             let layer = y / TILE_LAYER as usize;
@@ -856,7 +855,7 @@ fn fill_noise_inner<B: TerrainBlockStates>(
                 if is_proven(mask, y0) {
                     for z in tz..tz + tile {
                         for x in tx..tx + tile {
-                            let base = (x + z * sx) * sy;
+                            let base = (x + z * sx) * below_air;
                             density[base + y0..base + (y0 + step).min(below_air)].fill(1.0);
                         }
                     }
@@ -880,7 +879,7 @@ fn fill_noise_inner<B: TerrainBlockStates>(
                 for z in 0..tile {
                     for x in 0..tile {
                         let from = (x + z * tile) * height;
-                        let base = (tx + x + (tz + z) * sx) * sy;
+                        let base = (tx + x + (tz + z) * sx) * below_air;
                         density[base + y0..base + y1]
                             .copy_from_slice(&part_values[from..from + height]);
                     }
@@ -888,28 +887,17 @@ fn fill_noise_inner<B: TerrainBlockStates>(
                 y0 = y1;
             }
         }
-        if below_air < sy {
-            for column in 0..sx * sz {
-                density[column * sy + below_air..(column + 1) * sy].fill(-1.0);
-            }
-        }
     } else {
-    match proven_air_from {
-        Some(from) if from > by && from < by + sy as i32 => {
-            // Below the proven layers only; those above read as below 0.
-            let layers = (from - by) as usize;
-            let part = DensityVolume::new([16, layers as i32, 16], [bx, by, bz], [1; 3])
-                .map_err(SampleError::from)?;
-            let mut values = vec![0.0f32; part.size()];
-            final_density.sample_volume(context, &mut values, part)?;
-            for column in 0..sx * sz {
-                let to = &mut density[column * sy..(column + 1) * sy];
-                to[..layers].copy_from_slice(&values[column * layers..(column + 1) * layers]);
-                to[layers..].fill(-1.0);
-            }
-        }
-        _ => final_density.sample_volume(context, density, volume)?,
-    }
+        // A general sampler may accumulate into its output. Tile mode
+        // above overwrites every cell itself, including proven solid runs.
+        let sampled = if below_air == sy {
+            volume
+        } else {
+            volume.y_layers(0, below_air).map_err(SampleError::from)?
+        };
+        let out = &mut density[..sampled.size()];
+        out.fill(0.0);
+        final_density.sample_volume(context, out, sampled)?;
     }
     let air_above = aquifer.air_above_y();
     // A non-air, non-fluid default block may be written as a run without asking
@@ -925,8 +913,13 @@ fn fill_noise_inner<B: TerrainBlockStates>(
         let world_z = bz.wrapping_add(z as i32);
         for x in 0..sx {
             let world_x = bx.wrapping_add(x as i32);
-            let col_base = (x + z * sx) * sy;
-            let col_density = &density[col_base..col_base + sy];
+            // No block above the proven air line can change this column.
+            // Clear the aquifer's pending update once for the whole run.
+            if below_air < sy {
+                aquifer.note_skipped();
+            }
+            let col_base = (x + z * sx) * below_air;
+            let col_density = &density[col_base..col_base + below_air];
             // Heightmap updates at or below first-available - 2 are no-ops. In a
             // top-down vertical sweep, once an opaque block updates first-available
             // to world_y + 1, all lower blocks have world_y <= bound and can be
@@ -938,7 +931,7 @@ fn fill_noise_inner<B: TerrainBlockStates>(
                     .first_available(x as i32, z as i32)
                     .map(|first| first.wrapping_sub(2))
             });
-            let mut y = sy;
+            let mut y = below_air;
             while y > 0 {
                 y -= 1;
                 let world_y = by.wrapping_add(y as i32);
@@ -1137,6 +1130,53 @@ mod tests {
                 h1.as_ref().map(|m| m.raw_data()),
                 h2.as_ref().map(|m| m.raw_data())
             );
+        }
+    }
+
+    #[test]
+    fn clipped_noise_preserves_column_stride_above_and_below_the_skyline() {
+        // An uneven ceiling catches stale values from the next column, and
+        // both types of tile share a scratch buffer previously filled with NaN.
+        #[derive(Debug)]
+        struct Hills;
+        impl DensitySampler for Hills {
+            fn sample_value(
+                &self,
+                _: &mut SamplerContext,
+                [x, y, z]: [i32; 3],
+            ) -> Result<f32, SampleError> {
+                Ok(if y < (x + z * 3) % 23 { 1.0 } else { -1.0 })
+            }
+        }
+        let registry = test_registry();
+        let volume = DensityVolume::new([16, 64, 16], [0, -16, 0], [1; 3]).unwrap();
+        let solid = [0b11u64; 16];
+        for masks in [None, Some(&solid)] {
+            SCRATCH_DENSITY.with_borrow_mut(|buf| *buf = vec![f32::NAN; volume.size()]);
+            let mut chunk =
+                TerrainChunk::new(ChunkPos::new(0, 0), -16, 64, &registry, Properties).unwrap();
+            let mut aquifer = DisabledAquifer::new(TestPicker, BlockStateId(0));
+            fill_noise_from(
+                &mut chunk,
+                volume,
+                &Hills,
+                &mut SamplerContext::default(),
+                &mut aquifer,
+                BlockStateId(2),
+                Some(24),
+                masks,
+            )
+            .unwrap();
+            for z in 0..16 {
+                for x in 0..16 {
+                    let top = (x + z * 3) % 23;
+                    for y in -16..48 {
+                        assert_eq!(chunk.block(x, y, z).0, if y < top { 2 } else { 0 });
+                    }
+                    let map = chunk.heightmap(HeightmapType::WorldSurfaceWg).unwrap();
+                    assert_eq!(map.first_available(x, z).unwrap(), top);
+                }
+            }
         }
     }
 

@@ -320,6 +320,55 @@ mod tests {
     }
 
     #[test]
+    fn vein_shortcuts_only_apply_to_fully_covered_inactive_columns() {
+        use crate::registry::BlockStateId;
+        use crate::worldgen::{
+            anchor::WorldGenerationContext,
+            material_condition::{MaterialConditions, MaterialRule},
+        };
+        use horizon_core::{
+            density::ConstantSampler,
+            random::{RandomSource, XoroshiroRandom},
+        };
+
+        // A positive or NaN density must take the full rule, including
+        // when the other vein has a negative density everywhere.
+        let vein = |density| MaterialRule::OreVein {
+            ore: BlockStateId(5),
+            raw_ore: BlockStateId(5),
+            filler: BlockStateId(5),
+            raw_ore_chance: 0.0,
+            density: Arc::new(ConstantSampler(density)),
+            richness: Arc::new(ConstantSampler(1.0)),
+            filler_gap: Arc::new(ConstantSampler(-1.0)),
+        };
+        for (density, expected) in [(-1.0, 2), (0.0, 2), (1.0, 5), (f32::NAN, 5)] {
+            let mut worker = MaterialConditions::<XoroshiroRandom, _>::new(
+                WorldGenerationContext::new(-64, 384, 63),
+                XoroshiroRandom::new(7).fork_positional(),
+                sources(),
+            );
+            let index = worker
+                .add_rule(MaterialRule::Sequence(vec![
+                    vein(-1.0),
+                    vein(density),
+                    MaterialRule::Block(BlockStateId(2)),
+                ]))
+                .unwrap();
+            let variants = worker.surface_variants(index).unwrap();
+            for (x, lo, hi) in [(32, -64, -41), (48, -64, -41), (36, -64, 10)] {
+                let selected = worker.column_variants(&variants, x, -16, lo, hi);
+                worker.update_xz(x, -16, 0, 0);
+                worker.update_y(1, 1, i32::MIN, hi);
+                let actual = worker
+                    .try_apply(selected.rule(hi, false), BlockPos::new(x, hi, -16))
+                    .unwrap();
+                assert_eq!(actual, Some(BlockStateId(expected)));
+            }
+        }
+    }
+
+    #[test]
     fn block_index_matches_index_of_block() {
         let unit = DensityVolume::new([16, 24, 16], [i32::MAX - 7, -64, -16], [1; 3]).unwrap();
         let strided = DensityVolume::new([5, 3, 5], [-8, -64, 0], [4, 8, 4]).unwrap();
