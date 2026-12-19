@@ -381,6 +381,13 @@ impl Mailbox {
         done.pop_front()
     }
 }
+/// The latest worker snapshot for one column. A neighbour can change
+/// while it runs, even before the centre has its first light.
+struct PendingLight {
+    sequence: u64,
+    stale: bool,
+}
+
 pub struct Streaming {
     shared: Arc<Shared>,
     /// Columns generated and saved as they were left behind: new when they
@@ -424,7 +431,7 @@ pub struct Streaming {
     decorates: bool,
     /// `ChunkGenerator::decorates_beside_final`.
     saves_beside_final: bool,
-    lighting: FxHashMap<(i32, i32), u64>,
+    lighting: FxHashMap<(i32, i32), PendingLight>,
     meshing: FxHashMap<(i32, i32, i32), u64>,
     /// The sequence each section's latest accepted mesh was dispatched at
     /// (`CompiledSectionMesh.compileTaskStartTimeNs`).
@@ -467,11 +474,6 @@ pub struct Streaming {
     pub cutout_leaves: bool,
     /// Incremental relighting of block edits on lit chunks (see `light::relight`).
     light_tables: Arc<LightTables>,
-    /// Applied edits by sequence, replayed onto light jobs snapshotted before them.
-    light_log: Vec<(u64, (i32, i32, i32))>,
-    light_edit_sequence: u64,
-    /// Edit sequence at each in-flight light job's snapshot.
-    light_snapshots: FxHashMap<(i32, i32), u64>,
     pub generated_total: u64,
     pub meshed_total: u64,
     /// Chunks come from a server (`insert_remote`/`forget`): nothing is
@@ -1037,9 +1039,6 @@ impl Streaming {
             smooth_lighting: true,
             cutout_leaves: true,
             light_tables,
-            light_log: Vec::new(),
-            light_edit_sequence: 0,
-            light_snapshots: Default::default(),
             generated_total: 0,
             meshed_total: 0,
             remote: false,
@@ -1076,7 +1075,6 @@ impl Streaming {
     pub fn insert_remote(&mut self, world: &mut World, chunk: Chunk) {
         let key = (chunk.x, chunk.z);
         self.lighting.remove(&key);
-        self.light_snapshots.remove(&key);
         world.chunks.insert(key, Arc::new(chunk));
         self.lit.insert(key);
         self.generated_total += 1;
@@ -1526,11 +1524,22 @@ impl Streaming {
                 Done::Generated(chunk) => self.receive_generated(chunk, world),
                 Done::Saved(protos) => self.receive_saved(protos),
                 Done::Lit(x, z, sections, seq) => {
-                    if self.lighting.get(&(x, z)) != Some(&seq) {
+                    let key = (x, z);
+                    let Some(job) = self.lighting.get(&key) else {
+                        continue;
+                    };
+                    if job.sequence != seq {
                         continue;
                     }
-                    self.lighting.remove(&(x, z));
-                    let snapshot = self.light_snapshots.remove(&(x, z)).unwrap_or(u64::MAX);
+                    let stale = job.stale;
+                    self.lighting.remove(&key);
+                    if stale {
+                        // An incremental decrease may already have cleared
+                        // the path from the edit to this column. Replaying
+                        // it cannot remove light across that dark gap.
+                        world.dirty_light.insert(key);
+                        continue;
+                    }
                     if let Some(chunk) = world.chunks.get_mut(&(x, z)) {
                         let chunk = Arc::make_mut(chunk);
                         // Keep blocks edited since the snapshot; take only light.
@@ -1561,7 +1570,6 @@ impl Streaming {
                         } else {
                             Self::mark_light_changes(world, &changed);
                         }
-                        self.replay_light_edits(world, x, z, snapshot);
                     } else if self.away.contains(&(x, z)) {
                         // This snapshot cannot be applied while a region owns
                         // the column. Relight it on return so it can be sent.
@@ -1609,7 +1617,6 @@ impl Streaming {
                 self.lit.remove(key);
                 self.meshed.remove(key);
                 self.lighting.remove(key);
-                self.light_snapshots.remove(key);
             }
             if !far.is_empty() {
                 let far: HashSet<(i32, i32)> = far.iter().copied().collect();
@@ -1850,9 +1857,13 @@ impl Streaming {
             };
             world.dirty_light.remove(&(x, z));
             self.sequence += 1;
-            self.lighting.insert((x, z), self.sequence);
-            self.light_snapshots
-                .insert((x, z), self.light_edit_sequence);
+            self.lighting.insert(
+                (x, z),
+                PendingLight {
+                    sequence: self.sequence,
+                    stale: false,
+                },
+            );
             self.submit(
                 Some((x, z)),
                 1,
@@ -2018,41 +2029,24 @@ impl Streaming {
         );
         Self::mark_light_changes(world, &changed);
         Self::relight_beside_unlit(world, &changed);
-        if !self.light_snapshots.is_empty() {
-            for p in positions {
-                self.light_edit_sequence += 1;
-                self.light_log.push((self.light_edit_sequence, p));
+        // Only jobs that were already in flight could have captured an old
+        // state. Coalesce all edits into one retry on completion, without
+        // retaining a log or rescanning it for each completed column.
+        if !self.lighting.is_empty() {
+            for (x, _, z) in positions {
+                // Sky sources can move vertically, but either light layer
+                // loses at least one level per horizontal block. A target
+                // 15 or more steps away cannot be affected.
+                for cz in (z.saturating_sub(14) >> 4)..=(z.saturating_add(14) >> 4) {
+                    let dz = z.abs_diff(z.clamp(cz << 4, (cz << 4) + 15)) as i32;
+                    let reach = 14 - dz;
+                    for cx in (x.saturating_sub(reach) >> 4)..=(x.saturating_add(reach) >> 4) {
+                        if let Some(job) = self.lighting.get_mut(&(cx, cz)) {
+                            job.stale = true;
+                        }
+                    }
+                }
             }
-        }
-    }
-    /// A light job computed from blocks older than some edits: redo those
-    /// edits on top of its result.
-    fn replay_light_edits(&mut self, world: &mut World, x: i32, z: i32, snapshot: u64) {
-        let positions: Vec<(i32, i32, i32)> = self
-            .light_log
-            .iter()
-            .filter(|(seq, p)| {
-                *seq > snapshot && ((p.0 >> 4) - x).abs() <= 1 && ((p.2 >> 4) - z).abs() <= 1
-            })
-            .map(|(_, p)| *p)
-            .collect();
-        if !positions.is_empty() {
-            let mut changed = LightChanges::default();
-            crate::light::relight(
-                &mut world.chunks,
-                &self.light_tables,
-                self.sky_light,
-                &positions,
-                true,
-                &mut changed,
-            );
-            Self::mark_light_changes(world, &changed);
-            Self::relight_beside_unlit(world, &changed);
-        }
-        let oldest = self.light_snapshots.values().copied().min();
-        match oldest {
-            Some(oldest) => self.light_log.retain(|(seq, _)| *seq > oldest),
-            None => self.light_log.clear(),
         }
     }
     /// A column whose light an edit changed beside a column not lit yet gets

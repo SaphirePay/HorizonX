@@ -292,3 +292,77 @@ fn a_column_on_a_late_region_is_lit_when_it_returns() {
     assert!(streaming.is_lit(0, 0));
     assert_eq!(world.chunks.get(&key).unwrap().light(9, 63, 8) & 15, 14);
 }
+
+/// Removing a light in a neighbouring column after the worker took its
+/// snapshot can leave an isolated level 1 at the edge of the new chunk.
+/// By the time the job lands, the incremental decrease has already cleared
+/// the path leading to it. It cannot walk from the old source a second time.
+#[test]
+fn removing_a_neighbours_light_while_the_first_light_job_is_running() {
+    let Some(root) = resources() else { return };
+    let context = worker_context(&root);
+    let glow = context
+        .assets
+        .registry
+        .default_state("minecraft:glowstone")
+        .unwrap();
+    // Every source is 14 steps from the nearest cell of the centre.
+    // Cover a straight edge and corners, including negative coordinates.
+    for (sx, sz) in [(-14i32, 0i32), (-1, -13), (15, 29), (23, -6)] {
+        let mut world = World::new(BlockStateId(0), 0);
+        for z in -2..=2 {
+            for x in -2..=2 {
+                let mut c = Chunk::empty(x, z);
+                c.lit = (x, z) != (0, 0);
+                if (x, z) == (sx >> 4, sz >> 4) {
+                    c.set(sx & 15, 63, sz & 15, glow.0);
+                }
+                world.chunks.insert((x, z), Arc::new(c));
+            }
+        }
+        for z in -1..=1 {
+            for x in -1..=1 {
+                let region = std::array::from_fn(|dz| {
+                    std::array::from_fn(|dx| {
+                        world
+                            .chunks
+                            .get(&(x + dx as i32 - 1, z + dz as i32 - 1))
+                            .map(Arc::as_ref)
+                    })
+                });
+                let light = horizon_client::light::light_chunk(&region, &context.light, true);
+                if (x, z) == (0, 0) {
+                    let mut expected = Chunk::empty(0, 0);
+                    horizon_client::light::apply_lighting(&mut expected, light);
+                    assert_eq!(expected.light(sx.clamp(0, 15), 63, sz.clamp(0, 15)) & 15, 1);
+                } else {
+                    let neighbour = Arc::make_mut(world.chunks.get_mut(&(x, z)).unwrap());
+                    horizon_client::light::apply_lighting(neighbour, light);
+                }
+            }
+        }
+        let mut stream = Streaming::new(Arc::new(Saved), context.clone(), 1);
+        stream.remote = true;
+        stream.mesh = false;
+        world.dirty_light.insert((0, 0));
+        stream.update(&mut world);
+        assert!(stream.busy());
+        // The job holds the old region. Apply this before consuming its reply,
+        // regardless of how quickly the worker finished computing it.
+        world.set(sx, 63, sz, BlockStateId(0)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while stream.busy() {
+            assert!(Instant::now() < deadline);
+            stream.wait(Duration::from_millis(5));
+            stream.update(&mut world);
+        }
+        assert!(stream.is_lit(0, 0));
+        let actual = &world.chunks[&(0, 0)];
+        assert_eq!(
+            actual.light(sx.clamp(0, 15), 63, sz.clamp(0, 15)) & 15,
+            0,
+            "source at {sx} {sz}"
+        );
+        assert!(actual.sections.iter().all(|s| !s.light.any_block_light()));
+    }
+}
