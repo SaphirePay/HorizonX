@@ -291,9 +291,17 @@ impl Ord for Queued {
             .then(o.order.cmp(&self.order))
     }
 }
-struct Shared {
-    queue: Mutex<BinaryHeap<Queued>>,
+#[derive(Default)]
+struct WorkQueue {
+    jobs: Mutex<BinaryHeap<Queued>>,
     ready: Condvar,
+}
+
+struct Shared {
+    work: WorkQueue,
+    /// Run lighting, final conversion and proto saves independently of
+    /// terrain generation. Both queues follow the same ticket priorities.
+    light: WorkQueue,
     stop: AtomicBool,
     /// What meshing reads (block models and sprites), swapped when resource
     /// packs reload; each mesh job takes the current one.
@@ -381,6 +389,8 @@ pub struct Streaming {
     light_view: Arc<dyn Fn(&Proto) -> Option<Chunk> + Send + Sync>,
     non_air_sections: Arc<dyn Fn(&Proto) -> Option<SectionMask> + Send + Sync>,
     threads: Vec<thread::JoinHandle<()>>,
+    /// Worker count used to bound in-flight jobs, excluding lighting helpers.
+    workers: usize,
     order: u64,
     /// Ticks since the columns and protos that fell out of range were swept.
     scan_age: u8,
@@ -771,8 +781,8 @@ impl Streaming {
         threads: usize,
     ) -> Self {
         let shared = Arc::new(Shared {
-            queue: Mutex::new(BinaryHeap::new()),
-            ready: Condvar::new(),
+            work: WorkQueue::default(),
+            light: WorkQueue::default(),
             stop: AtomicBool::new(false),
             context: RwLock::new(context.clone()),
             done: Mailbox::default(),
@@ -782,17 +792,29 @@ impl Streaming {
         let workers = threads.max(1);
         let light_tables = context.light.clone();
         let saves: Arc<dyn Saves> = generator.clone();
-        let threads = (0..threads.max(1))
+        // A decorating generator spends about one sixth of its work finishing
+        // and lighting chunks. The extra capacity absorbs bursts of finished
+        // rows. A client that just meshes received chunks needs no helpers.
+        let decorates = generator.decorates();
+        let total = workers + if decorates { workers.div_ceil(4) } else { 0 };
+        let threads = (0..total)
             .map(|i| {
                 let shared = shared.clone();
                 let generator = generator.clone();
                 let light = context.light.clone();
+                let helper = i >= workers;
+                let name = if helper {
+                    format!("horizon-worker-light-{}", i - workers)
+                } else {
+                    format!("horizon-worker-{i}")
+                };
                 thread::Builder::new()
-                    .name(format!("horizon-worker-{i}"))
+                    .name(name)
                     .spawn(move || {
                         // Ticks and frames come first (horizon_threads).
                         horizon_threads::behind_server();
-                        let mut worker = generator.worker();
+                        let tasks = if helper { &shared.light } else { &shared.work };
+                        let mut worker = None;
                         // The face visibility table and its occlusion cache stay with
                         // the worker across mesh jobs, like vanilla's per-thread cache:
                         // cloning it per job copied every state and face shape.
@@ -800,7 +822,7 @@ impl Streaming {
                         let mut mesh_scratch = MeshScratch::default();
                         loop {
                             let job = {
-                                let mut queue = shared.queue.lock().unwrap();
+                                let mut queue = tasks.jobs.lock().unwrap();
                                 let mut released = false;
                                 loop {
                                     if shared.stop.load(Ordering::Relaxed) {
@@ -816,7 +838,7 @@ impl Streaming {
                                         // Asleep without work: chunks this worker generated are freed by
                                         // the server thread into this worker's heap, which only this
                                         // thread can hand back to the OS.
-                                        let (woken, wait) = shared
+                                        let (woken, wait) = tasks
                                             .ready
                                             .wait_timeout(queue, horizon_threads::IDLE_COLLECT)
                                             .unwrap();
@@ -824,12 +846,12 @@ impl Streaming {
                                         if wait.timed_out() && queue.is_empty() {
                                             drop(queue);
                                             horizon_threads::collect_this_thread();
-                                            queue = shared.queue.lock().unwrap();
+                                            queue = tasks.jobs.lock().unwrap();
                                         }
                                         continue;
                                     }
                                     let (woken, wait) =
-                                        shared.ready.wait_timeout(queue, IDLE_RELEASE).unwrap();
+                                        tasks.ready.wait_timeout(queue, IDLE_RELEASE).unwrap();
                                     queue = woken;
                                     if wait.timed_out() && queue.is_empty() {
                                         // A server nobody is on, a client standing still:
@@ -837,7 +859,9 @@ impl Streaming {
                                         // face cache and scratch) until the next job
                                         // needs them.
                                         drop(queue);
-                                        generator.idle(&mut worker);
+                                        if let Some(worker) = &mut worker {
+                                            generator.idle(worker);
+                                        }
                                         faces = None;
                                         mesh_scratch = MeshScratch::default();
                                         released = true;
@@ -846,7 +870,7 @@ impl Streaming {
                                         // runs short: once every worker has freed its own,
                                         // hand them back.
                                         if shared.released.fetch_add(1, Ordering::Relaxed) + 1
-                                            == workers
+                                            == total
                                         {
                                             // No worker needs retained mesh capacity now.
                                             // Drop it outside the pool lock before asking
@@ -856,33 +880,34 @@ impl Streaming {
                                             drop(meshes);
                                             horizon_threads::release_free_memory();
                                         }
-                                        queue = shared.queue.lock().unwrap();
+                                        queue = tasks.jobs.lock().unwrap();
                                     }
                                 }
                             };
                             let done = match job {
-                                Job::Generate(x, z) => match generator.load(x, z) {
-                                    Some(chunk) => {
-                                        generator.prepare_loaded(&mut worker, &chunk);
+                                Job::Generate(x, z) => {
+                                    let worker = worker.get_or_insert_with(|| generator.worker());
+                                    if let Some(chunk) = generator.load(x, z) {
+                                        generator.prepare_loaded(worker, &chunk);
                                         Done::Generated(chunk)
-                                    }
-                                    None => {
-                                        let proto = generator.proto(&mut worker, x, z);
+                                    } else {
+                                        let proto = generator.proto(worker, x, z);
                                         let decorated = generator.is_decorated(&proto);
                                         Done::Proto(x, z, proto, decorated)
                                     }
-                                },
+                                }
                                 Job::Decorate(x, z, mut region, finals) => {
+                                    let worker = worker.get_or_insert_with(|| generator.worker());
                                     // The final chunks' proto chunks, made here: a
                                     // generated proto chunk holding their blocks.
                                     for (i, snapshot) in &finals {
                                         if let Some(proto) =
-                                            generator.proto_beside_final(&mut worker, snapshot)
+                                            generator.proto_beside_final(worker, snapshot)
                                         {
                                             region[*i] = proto;
                                         }
                                     }
-                                    generator.decorate(&mut worker, &mut region);
+                                    generator.decorate(worker, &mut region);
                                     let mut writes = FinalWrites::default();
                                     for (i, snapshot) in &finals {
                                         let blocks = generator.final_writes(snapshot, &region[*i]);
@@ -969,6 +994,7 @@ impl Streaming {
             light_view,
             non_air_sections,
             threads,
+            workers,
             order: 0,
             scan_age: 0,
             scan_area: ((i32::MIN, i32::MIN), i32::MIN),
@@ -985,7 +1011,7 @@ impl Streaming {
             order_area: None,
             queue_basis: Default::default(),
             finishing: Default::default(),
-            decorates: generator.decorates(),
+            decorates,
             saves_beside_final: generator.decorates_beside_final(),
             lighting: Default::default(),
             meshing: Default::default(),
@@ -1111,14 +1137,20 @@ impl Streaming {
     fn submit(&mut self, at: Option<(i32, i32)>, bias: i64, job: Job) {
         self.order += 1;
         let priority = at.map_or(i64::MIN, |(x, z)| self.distance(x, z) * 4 + bias);
-        self.shared.queue.lock().unwrap().push(Queued {
+        let tasks =
+            if self.decorates && matches!(job, Job::Light(..) | Job::Finish(..) | Job::Save(..)) {
+                &self.shared.light
+            } else {
+                &self.shared.work
+            };
+        tasks.jobs.lock().unwrap().push(Queued {
             priority,
             at,
             bias,
             order: self.order,
             job,
         });
-        self.shared.ready.notify_one();
+        tasks.ready.notify_one();
     }
     /// Rank the queued jobs again when what their priorities were computed
     /// from changed: the centre, the extra areas, the band, or the loading
@@ -1135,8 +1167,10 @@ impl Streaming {
             return;
         }
         self.queue_basis = (basis, self.extra.clone());
-        let mut queue = self.shared.queue.lock().unwrap();
-        rank_again(&mut queue, |x, z| self.distance(x, z));
+        for tasks in [&self.shared.work, &self.shared.light] {
+            let mut queue = tasks.jobs.lock().unwrap();
+            rank_again(&mut queue, |x, z| self.distance(x, z));
+        }
     }
     fn receive_decorated(
         &mut self,
@@ -1406,7 +1440,8 @@ impl Streaming {
         self.meshing.contains_key(&section)
     }
     pub fn pending(&self) -> usize {
-        self.shared.queue.lock().unwrap().len()
+        let work = self.shared.work.jobs.lock().unwrap().len();
+        work + self.shared.light.jobs.lock().unwrap().len()
     }
     /// Whether any chunk is queued or on its way from generation to a mesh.
     pub fn busy(&self) -> bool {
@@ -1527,6 +1562,10 @@ impl Streaming {
                             Self::mark_light_changes(world, &changed);
                         }
                         self.replay_light_edits(world, x, z, snapshot);
+                    } else if self.away.contains(&(x, z)) {
+                        // This snapshot cannot be applied while a region owns
+                        // the column. Relight it on return so it can be sent.
+                        world.dirty_light.insert((x, z));
                     }
                 }
                 Done::Meshed(x, sy, z, mesh, seq) => {
@@ -1653,7 +1692,7 @@ impl Streaming {
         // Decorate chunks whose 3x3 proto neighbourhood is available, in
         // vanilla's order: decoration is order dependent where write regions
         // overlap (see `DecorationOrder`).
-        let workers = self.threads.len();
+        let workers = self.workers;
         Self::stage_mark("st_decorate", &mut stage);
         if self.decorates && self.order_area != Some((self.center, self.radius)) {
             let (decorated, chunks) = (&self.decorated, &world.chunks);
@@ -1792,7 +1831,10 @@ impl Streaming {
         let mut gone: Vec<(i32, i32)> = Vec::new();
         for &(x, z) in world.dirty_light.iter() {
             if !world.chunks.contains_key(&(x, z)) {
-                gone.push((x, z));
+                // Keep the request if a region still owns the column.
+                if !self.away.contains(&(x, z)) {
+                    gone.push((x, z));
+                }
             } else if self.light_region_ready(world, x, z) {
                 light.push((self.distance(x, z), x, z));
             }
@@ -1800,7 +1842,7 @@ impl Streaming {
         for key in gone {
             world.dirty_light.remove(&key);
         }
-        let room = (self.threads.len() * 4).saturating_sub(self.lighting.len());
+        let room = (self.workers * 4).saturating_sub(self.lighting.len());
         nearest_first(&mut light, room);
         for (_, x, z) in light {
             let Some(region) = self.light_region(world, x, z) else {
@@ -1888,7 +1930,7 @@ impl Streaming {
         // jobs went stale long before a worker reached them (#3629). What
         // stays dirty is asked for again, from the current centre, as
         // capacity frees; `requeue` then has a small queue to keep close.
-        let room = (self.threads.len() * 32).saturating_sub(self.meshing.len());
+        let room = (self.workers * 32).saturating_sub(self.meshing.len());
         nearest_first(&mut candidates, room);
         for (_, x, z, sections) in candidates {
             let Some(region) = Self::region(world, x, z) else {
@@ -2618,7 +2660,12 @@ impl Drop for Streaming {
             }
         }
         self.shared.stop.store(true, Ordering::Relaxed);
-        self.shared.ready.notify_all();
+        // Take each lock before notifying so a worker between its stop
+        // check and wait cannot miss shutdown and sleep out the timeout.
+        for tasks in [&self.shared.work, &self.shared.light] {
+            let _queue = tasks.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            tasks.ready.notify_all();
+        }
         for t in self.threads.drain(..) {
             let _ = t.join();
         }

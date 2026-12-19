@@ -32,6 +32,20 @@ fn resources() -> Option<std::path::PathBuf> {
     root.join("items.json").exists().then_some(root)
 }
 
+fn worker_context(root: &Path) -> Arc<WorkerContext> {
+    let assets = Arc::new(Assets::load(root).unwrap());
+    let render = Arc::new(assets.reload(root).unwrap());
+    let facts = BlockFacts::load(root, assets.registry).unwrap();
+    let visibility = models::load_visibility(root, assets.registry).unwrap();
+    Arc::new(WorkerContext {
+        tables: Arc::new(MeshTables::new(&assets, &render, &facts, visibility).unwrap()),
+        light: Arc::new(LightTables::load(root, assets.registry, &facts).unwrap()),
+        biomes: Arc::new(Biomes::load(root).unwrap()),
+        assets,
+        render,
+    })
+}
+
 /// A saved world: every column loads with its light, as saved chunks do.
 struct Saved;
 impl ChunkGenerator for Saved {
@@ -56,17 +70,7 @@ fn columns_loaded_past_the_render_distance_mesh_when_they_come_in_range() {
     let Some(root) = resources() else {
         return;
     };
-    let assets = Arc::new(Assets::load(&root).unwrap());
-    let render = Arc::new(assets.reload(&root).unwrap());
-    let facts = BlockFacts::load(&root, assets.registry).unwrap();
-    let visibility = models::load_visibility(&root, assets.registry).unwrap();
-    let context = Arc::new(WorkerContext {
-        tables: Arc::new(MeshTables::new(&assets, &render, &facts, visibility).unwrap()),
-        light: Arc::new(LightTables::load(&root, assets.registry, &facts).unwrap()),
-        biomes: Arc::new(Biomes::load(&root).unwrap()),
-        assets,
-        render: render.clone(),
-    });
+    let context = worker_context(&root);
     let mut streaming = Streaming::new(Arc::new(Saved), context, 3);
     streaming.radius = 4;
     let mut world = World::new(BlockStateId(0), 0);
@@ -141,17 +145,8 @@ fn relit_columns_keep_every_mesh_current() {
     let Some(root) = resources() else {
         return;
     };
-    let assets = Arc::new(Assets::load(&root).unwrap());
-    let render = Arc::new(assets.reload(&root).unwrap());
-    let facts = BlockFacts::load(&root, assets.registry).unwrap();
-    let visibility = models::load_visibility(&root, assets.registry).unwrap();
-    let context = Arc::new(WorkerContext {
-        tables: Arc::new(MeshTables::new(&assets, &render, &facts, visibility).unwrap()),
-        light: Arc::new(LightTables::load(&root, assets.registry, &facts).unwrap()),
-        biomes: Arc::new(Biomes::load(&root).unwrap()),
-        assets: assets.clone(),
-        render: render.clone(),
-    });
+    let context = worker_context(&root);
+    let assets = &context.assets;
     let state = |name: &str| assets.registry.default_state(name).unwrap().0;
     let (stone, glowstone, torch) = (
         state("minecraft:stone"),
@@ -246,4 +241,54 @@ fn relit_columns_keep_every_mesh_current() {
             assert!((0..24).all(|sy| meshes.contains_key(&(x, sy, z))));
         }
     }
+}
+
+/// A region may run past the tick that consumes a queued light result.
+/// Its column should become ready for the client as soon as it's back.
+#[test]
+fn a_column_on_a_late_region_is_lit_when_it_returns() {
+    let Some(root) = resources() else { return };
+    let context = worker_context(&root);
+    let registry = context.assets.registry;
+    let generator = horizon_client::vanillagen::VanillaTerrain::new(
+        &root.join("worldgen"),
+        registry,
+        &context.biomes,
+        1,
+    )
+    .unwrap();
+    let mut streaming = Streaming::new(Arc::new(generator), context, 1);
+    streaming.mesh = false;
+    streaming.remote = true; // the test supplies exactly the 3x3 light region
+    let mut world = World::new(BlockStateId(0), 0);
+    for z in -1..=1 {
+        for x in -1..=1 {
+            world.chunks.insert((x, z), Arc::new(Chunk::empty(x, z)));
+        }
+    }
+    let key = (0, 0);
+    world.dirty_light.insert(key);
+    streaming.update(&mut world);
+    assert!(streaming.busy());
+    let mut column = world.chunks.remove(&key).unwrap();
+    streaming.away.insert(key);
+    let settle = |stream: &mut Streaming, world: &mut World| {
+        let start = Instant::now();
+        stream.update(world);
+        while stream.busy() {
+            assert!(start.elapsed() < Duration::from_secs(15));
+            stream.wait(Duration::from_millis(5));
+            stream.update(world);
+        }
+    };
+    settle(&mut streaming, &mut world);
+    assert!(world.dirty_light.contains(&key));
+    // Require a fresh result using the block placed while the column was away.
+    let glow = registry.default_state("minecraft:glowstone").unwrap();
+    Arc::make_mut(&mut column).set(8, 63, 8, glow.0);
+    streaming.away.remove(&key);
+    world.chunks.insert(key, column);
+    settle(&mut streaming, &mut world);
+    assert!(streaming.is_lit(0, 0));
+    assert_eq!(world.chunks.get(&key).unwrap().light(9, 63, 8) & 15, 14);
 }
