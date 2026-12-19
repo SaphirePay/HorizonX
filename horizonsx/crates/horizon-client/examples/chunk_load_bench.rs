@@ -89,19 +89,23 @@ fn main() -> Result<(), Error> {
     streaming.radius = radius;
     let mut world = World::new(BlockStateId(0), 0);
     let started = Instant::now();
-    let mut quiet = 0;
-    while quiet < 100 {
-        let before = world.chunks.len();
+    // An empty queue can mean every job is currently running. Wait for
+    // those results as well, including the last lighting jobs.
+    loop {
         let _ = streaming.update(&mut world);
-        thread::sleep(Duration::from_millis(2));
-        quiet = if streaming.pending() == 0 && before == world.chunks.len() {
-            quiet + 1
-        } else {
-            0
-        };
+        if !streaming.busy() {
+            break;
+        }
+        if started.elapsed() > Duration::from_secs(300) {
+            return Err(format!("streaming timed out: {:?}", streaming.stages()).into());
+        }
+        streaming.wait(Duration::from_millis(2));
     }
-    let generated = started.elapsed() - Duration::from_millis(2 * 100);
+    let generated = started.elapsed();
     let columns = world.chunks.len();
+    if columns == 0 || world.chunks.keys().any(|&(x, z)| !streaming.is_lit(x, z)) {
+        return Err(format!("incomplete lighting for {columns} columns").into());
+    }
     println!(
         "generated and lit {columns} columns in {:.0} ms with {threads} workers ({:.2} ms per column)",
         generated.as_secs_f64() * 1e3,
@@ -129,6 +133,9 @@ fn main() -> Result<(), Error> {
         })
         .flat_map(|region| (0..HEIGHT / 16).map(move |sy| (region.clone(), sy)))
         .collect();
+    if regions.is_empty() {
+        return Err("no complete neighbourhoods to mesh".into());
+    }
     let mut best = Duration::MAX;
     let (mut vertices, mut checksum) = (0, 0);
     for _ in 0..rounds.max(1) {
@@ -153,6 +160,9 @@ fn main() -> Result<(), Error> {
             let mesh = mesher.mesh(&borrow(region), *sy);
             spent += thread_cpu().ok_or("no thread CPU clock here")? - started;
             vertices += mesh.solid.len() + mesh.translucent.len();
+            mesh.visibility.hash(&mut hash);
+            mesh.block_entities.hash(&mut hash);
+            mesh.sprite_layers.hash(&mut hash);
             bytemuck::cast_slice::<_, u8>(&mesh.solid).hash(&mut hash);
             bytemuck::cast_slice::<_, u8>(&mesh.translucent).hash(&mut hash);
         }
