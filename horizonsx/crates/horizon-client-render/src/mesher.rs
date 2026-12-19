@@ -907,18 +907,28 @@ impl Padded {
     #[inline]
     fn light_row(layer: &crate::chunk::Light, start: usize, row: &mut [u8]) {
         use crate::chunk::Light;
-        debug_assert!(start % 2 == 0 && row.len() % 2 == 0);
+        debug_assert!(start.is_multiple_of(2) && row.len().is_multiple_of(2));
         match layer {
             Light::Uniform(level) => row.fill(*level),
             Light::Full(data) => row.copy_from_slice(&data[start..start + row.len()]),
             Light::Sky(data, block) => {
-                for (pair, &packed) in row.chunks_exact_mut(2).zip(&data[start >> 1..]) {
+                for (pair, &packed) in row
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(&data[start >> 1..])
+                {
                     pair[0] = (packed << 4) | block;
                     pair[1] = (packed & 0xF0) | block;
                 }
             }
             Light::Block(sky, data) => {
-                for (pair, &packed) in row.chunks_exact_mut(2).zip(&data[start >> 1..]) {
+                for (pair, &packed) in row
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(&data[start >> 1..])
+                {
                     pair[0] = (sky << 4) | (packed & 0xF);
                     pair[1] = (sky << 4) | (packed >> 4);
                 }

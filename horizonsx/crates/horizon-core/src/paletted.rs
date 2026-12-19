@@ -216,7 +216,7 @@ fn pack_ids(bits: u8, ids: &[u32]) -> Vec<u64> {
             .enumerate()
             .fold(0, |word, (i, &id)| word | (u64::from(id) << (i * width)))
     };
-    if bits == 4 && ids.len().is_multiple_of(16) {
+    if bits == 4 && ids.len() % 16 == 0 {
         return ids.chunks_exact(16).map(|chunk| pack(chunk, 4)).collect();
     }
     let bits = usize::from(bits);
