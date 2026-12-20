@@ -27,7 +27,7 @@ pub fn decode(bytes: &[u8]) -> serde_json::Result<Option<Vec<Entry<'_>>>> {
 // RawValue skips numeric range and depth checks. A non-allocating validation pass
 // keeps the original Value loader's JSON errors, even in overwritten/unused fields.
 #[derive(Default)]
-struct Validate;
+pub(super) struct Validate;
 impl<'de> Container<'de> for Validate {}
 impl<'de> Deserialize<'de> for Validate {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -137,7 +137,7 @@ fn text(v: Value) -> Option<String> {
 }
 
 #[derive(Default)]
-struct Entries<'a>(pub Option<Vec<Entry<'a>>>);
+pub(super) struct Entries<'a>(pub Option<Vec<Entry<'a>>>);
 impl<'de> Container<'de> for Entries<'de> {
     fn seq<A: SeqAccess<'de>>(mut seq: A) -> Result<Self, A::Error> {
         let mut entries = Vec::new();
@@ -152,7 +152,7 @@ impl<'de> Deserialize<'de> for Entries<'de> {
         container(d)
     }
 }
-object!(Gameplay<'a> { states: Entries<'a> = Entries::default() => typed });
+object!(pub(super) Gameplay<'a> { states: Entries<'a> = Entries::default() => typed });
 object!(pub SoundId<'a> { id: Option<String> = None => value(text) });
 object!(pub Sound<'a> {
     volume: f64 = 1.0 => value(|v: Value| v.as_f64().unwrap_or(1.0)),

@@ -2,12 +2,12 @@
 //! Build with `cargo build --release -p horizon-client --example gameplay_decode_profile`.
 //! Each invocation runs one phase in a separate process for CPU/RSS measurements.
 #[allow(dead_code)]
-#[path = "../../horizon-items/src/blocks/decode.rs"]
+#[path = "../../horizon-world/src/level/data/gameplay.rs"]
 mod decode;
 
+use horizon_world::level::GameplayStateSource;
 use std::{hint::black_box, path::Path, time::Instant};
 
-// The included private decoder expects the parent crate Result alias.
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn main() -> Result<()> {

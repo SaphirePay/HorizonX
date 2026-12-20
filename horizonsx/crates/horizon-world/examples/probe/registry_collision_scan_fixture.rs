@@ -136,6 +136,7 @@ struct MovementShapes {
 struct World<'r> {
     movement: Option<MovementShapes>,
     chunks: BTreeMap<(i32, i32), (TerrainChunk<'r, Properties>, Entities)>,
+    liquid_section: Option<horizon_world::chunk::BlockSection<'r>>,
     global: Entities,
     trace: SharedTrace,
 }
@@ -187,10 +188,11 @@ impl FluidOccupancyWorld for World<'_> {
         self.trace
             .borrow_mut()
             .query(format!("liquid-section {y}"))?;
-        self.chunks[&chunk]
+        let generated = self.chunks[&chunk]
             .0
             .section((y + 1) as usize)
-            .ok_or_else(|| io::Error::other("missing section"))
+            .ok_or_else(|| io::Error::other("missing section"))?;
+        Ok(self.liquid_section.insert(generated.to_block_section()?))
     }
     fn minimum_y(&mut self) -> io::Result<i32> {
         self.trace.borrow_mut().query("liquid-min-y".into())?;
@@ -443,6 +445,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .transpose()?;
         let mut world = World {
+            liquid_section: None,
             movement,
             chunks,
             global: Entities {

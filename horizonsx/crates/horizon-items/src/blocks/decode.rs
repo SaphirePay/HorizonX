@@ -2,9 +2,7 @@
 use serde_json::{Value, value::RawValue};
 use std::{
     collections::{HashMap, hash_map::Entry as MapEntry},
-    fmt,
     hash::{Hash, Hasher},
-    marker::PhantomData,
     sync::Arc,
 };
 
