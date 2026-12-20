@@ -269,6 +269,14 @@ fn command_export(dir: &Path) -> Option<Arc<serde_json::Value>> {
     export
 }
 
+/// Resolve the read-only command inputs while the other startup workers
+/// are loading. World-specific permissions and packs still bind on open.
+pub(super) fn preload_registry_inputs(root: &Path, registry: &'static BlockRegistry) {
+    resource_ids(root);
+    block_properties(registry);
+    let _ = command_export(root);
+}
+
 /// The dedicated server has finished building its command registries and
 /// owns the resulting tables. It need not keep the input documents for
 /// another world selection. A later world can repopulate these caches.

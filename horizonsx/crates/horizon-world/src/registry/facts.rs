@@ -81,26 +81,42 @@ struct State(BlockState);
 
 impl<'de> Deserialize<'de> for State {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Shape {
-            Name(String),
-            Full {
-                id: String,
-                #[serde(default)]
-                properties: BTreeMap<String, String>,
-            },
+        // Dispatch the two shapes directly. An untagged enum first
+        // buffered every property in an intermediate tree.
+        struct StateVisitor;
+        impl<'de> Visitor<'de> for StateVisitor {
+            type Value = State;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a block name or state object")
+            }
+
+            fn visit_str<E: de::Error>(self, name: &str) -> Result<State, E> {
+                self.visit_string(name.to_owned())
+            }
+
+            fn visit_string<E: de::Error>(self, name: String) -> Result<State, E> {
+                Ok(State(BlockState {
+                    name,
+                    properties: Default::default(),
+                }))
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<State, A::Error> {
+                #[derive(Deserialize)]
+                struct Full {
+                    id: String,
+                    #[serde(default)]
+                    properties: BTreeMap<String, String>,
+                }
+                let full = Full::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(State(BlockState {
+                    name: full.id,
+                    properties: full.properties.into(),
+                }))
+            }
         }
-        Ok(State(match Shape::deserialize(deserializer)? {
-            Shape::Name(name) => BlockState {
-                name,
-                properties: Default::default(),
-            },
-            Shape::Full { id, properties } => BlockState {
-                name: id,
-                properties: properties.into(),
-            },
-        }))
+        deserializer.deserialize_any(StateVisitor)
     }
 }
 
@@ -145,6 +161,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rejects_duplicate_and_malformed_states() {
+        for state in [
+            r#"{"id":"test:stone","properties":null}"#,
+            r#"{"id":"test:stone","properties":{"age":2}}"#,
+            r#"{"id":"test:stone","id":"test:stone"}"#,
+            r#"{"properties":{}}"#,
+            "true",
+            "null",
+        ] {
+            assert!(serde_json::from_str::<super::State>(state).is_err());
+        }
+        let duplicated = br#"{"defaults":{"test:stone":0},"states":[
+            ["test:stone",false,false,"","test:stone"],
+            ["test:stone",false,false,"",{"id":"test:stone"}]
+        ]}"#;
+        assert!(BlockRegistry::from_facts_json(&duplicated[..]).is_err());
+    }
+
     /// The streamed registry is the one the JSON and NBT trees built.
     #[test]
     fn matches_the_tree_built_registry() {
@@ -176,10 +211,16 @@ mod tests {
         ]))
         .unwrap();
         let (streamed, flags) = BlockRegistry::from_facts_json_with_flags(&bytes[..]).unwrap();
+        let (file, file_flags) =
+            BlockRegistry::from_facts_file_with_flags(std::fs::File::open(&path).unwrap()).unwrap();
         assert_eq!(streamed.len(), tree.len());
+        assert_eq!(file.len(), tree.len());
+        assert_eq!(file_flags, flags);
         for (i, row) in rows.iter().enumerate() {
             let id = BlockStateId(i as u32);
             assert_eq!(streamed.state(id), tree.state(id));
+            assert_eq!(file.state(id), tree.state(id));
+            assert_eq!(file.id(tree.state(id).unwrap()), Some(id));
             assert_eq!(
                 flags[i],
                 (row[1].as_bool().unwrap(), row[2].as_bool().unwrap())
@@ -187,6 +228,7 @@ mod tests {
         }
         for name in facts["defaults"].as_object().unwrap().keys() {
             assert_eq!(streamed.default_state(name), tree.default_state(name));
+            assert_eq!(file.default_state(name), tree.default_state(name));
         }
     }
 }

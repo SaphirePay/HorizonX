@@ -107,17 +107,18 @@ impl Tree {
             collect(&root, &root, &ns.file_name().to_string_lossy(), &mut files);
         }
         // One JSON per id, the packs' over the game's own.
-        let mut json: BTreeMap<String, Value> = BTreeMap::new();
+        use rayon::prelude::*;
         files.sort();
-        for (id, path) in files {
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(v) = serde_json::from_str::<Value>(&text) else {
-                continue;
-            };
-            json.insert(id, v);
-        }
+        // Read independent files in parallel. Collect the indexed results
+        // in order before merging duplicate IDs and applying the overlay.
+        let loaded: Vec<_> = files
+            .into_par_iter()
+            .map(|(id, path)| {
+                let bytes = std::fs::read(path).ok()?;
+                Some((id, serde_json::from_slice::<Value>(&bytes).ok()?))
+            })
+            .collect();
+        let mut json: BTreeMap<String, Value> = loaded.into_iter().flatten().collect();
         for (id, files) in overlay.kind("advancement") {
             match serde_json::from_slice::<Value>(horizon_world::loot::PackOverlay::top(files)) {
                 Ok(v) => {
@@ -250,7 +251,11 @@ fn collect(root: &Path, dir: &Path, ns: &str, out: &mut Vec<(String, std::path::
     };
     for e in entries.flatten() {
         let p = e.path();
-        if p.is_dir() {
+        let directory = e.file_type().map_or_else(
+            |_| p.is_dir(),
+            |ty| ty.is_dir() || (ty.is_symlink() && p.is_dir()),
+        );
+        if directory {
             collect(root, &p, ns, out);
         } else if p.extension().is_some_and(|x| x == "json") {
             let rel = p.strip_prefix(root).unwrap_or(&p).with_extension("");

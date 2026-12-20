@@ -109,7 +109,7 @@ impl Assets {
             return Err(invalid("resources do not match Horizon's pinned data version").into());
         }
         let (registry, flags) =
-            BlockRegistry::from_facts_json_with_flags(File::open(root.join("facts.json"))?)?;
+            BlockRegistry::from_facts_file_with_flags(File::open(root.join("facts.json"))?)?;
         let bundle: Value =
             serde_json::from_reader(BufReader::new(File::open(root.join("block-tags.json"))?))?;
         let mut definitions = TagDefinitions::default();

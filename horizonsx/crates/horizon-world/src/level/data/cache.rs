@@ -675,7 +675,7 @@ impl Snapshot {
             }
         }
         let potted_by_content = super::potted_by_content(&blocks, &table);
-        Ok(Behaviours {
+        Ok(Behaviours::from_tables(Arc::new(BehaviourTables {
             table,
             props,
             named,
@@ -690,10 +690,7 @@ impl Snapshot {
             potted_by_content,
             liquid_blocks,
             dynamic,
-            occlusion_cache: Default::default(),
-            growth: Default::default(),
-            motion_top: Default::default(),
-        })
+        })))
     }
 }
 
@@ -852,6 +849,35 @@ mod tests {
             serde_json::to_value(Snapshot::capture(&reference)).unwrap(),
             serde_json::to_value(Snapshot::capture(&compact)).unwrap()
         );
+    }
+
+    #[test]
+    fn boot_readers_share_immutable_tables_only_inside_the_load() {
+        let Some(root) = fixture() else {
+            return;
+        };
+        let registry = super::super::load_registry(&root.0).unwrap();
+        let report =
+            Arc::new(super::super::read_json(&root.0.join("block-behaviours.json")).unwrap());
+        let guard = Behaviours::share_during_boot(&registry, &root.0, report);
+        let (game, generator) = std::thread::scope(|scope| {
+            let task = scope.spawn(|| Behaviours::load(&registry, &root.0).unwrap());
+            let game = Behaviours::load(&registry, &root.0).unwrap();
+            (game, task.join().unwrap())
+        });
+        assert!(Arc::ptr_eq(&game.tables, &generator.tables));
+        assert!(!std::ptr::eq(&game.growth, &generator.growth));
+        assert!(!std::ptr::eq(
+            &game.occlusion_cache,
+            &generator.occlusion_cache
+        ));
+        assert!(Behaviours::load(&registry, &root.0.join("missing")).is_err());
+        let weak = Arc::downgrade(&game.tables);
+        drop(guard);
+        fs::write(root.0.join("block-behaviours.json"), b"{}").unwrap();
+        assert!(Behaviours::load(&registry, &root.0).is_err());
+        drop((game, generator));
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

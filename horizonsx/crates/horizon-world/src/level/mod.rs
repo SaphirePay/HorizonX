@@ -684,8 +684,8 @@ pub trait GameplayStateSource {
     fn sound_id(&self, name: &str) -> &str;
 }
 
-/// Immutable vanilla block-behaviour tables. Build once with [`Behaviours::load`].
-pub struct Behaviours {
+/// Immutable state and shape tables, shared by the game and its terrain generator.
+pub struct BehaviourTables {
     pub table: StateTable,
     pub props: Props,
     pub named: Named,
@@ -701,6 +701,20 @@ pub struct Behaviours {
     liquid_blocks: FluidBlockBindings,
     /// Uncached (position- or block-entity-dependent) collision shapes.
     dynamic: HashMap<BlockStateId, crate::dynamic_support::DynamicSupport>,
+}
+
+/// A scoped handoff between startup workers. The registry only holds a
+/// weak reference and later loads can read changed resources as usual.
+pub struct BehaviourLoad {
+    root: std::path::PathBuf,
+    report: Arc<serde_json::Value>,
+    tables: std::sync::Mutex<Option<Arc<BehaviourTables>>>,
+}
+
+/// Each consumer keeps its own runtime caches and feature registry.
+/// Sharing growth would form a cycle back to the generator via LiveFeatures.
+pub struct Behaviours {
+    tables: Arc<BehaviourTables>,
     occlusion_cache: RwLock<HashMap<(i32, i32, u8), bool>>,
     growth: growth::Growth,
     /// HorizonsX: per block state, whether it ends `getHeightmapPos(MOTION_BLOCKING)`'s scan (blocks motion
@@ -708,7 +722,47 @@ pub struct Behaviours {
     motion_top: std::sync::OnceLock<Vec<bool>>,
 }
 
+impl std::ops::Deref for Behaviours {
+    type Target = BehaviourTables;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tables
+    }
+}
+
 impl Behaviours {
+    fn from_tables(tables: Arc<BehaviourTables>) -> Self {
+        Self {
+            tables,
+            occlusion_cache: Default::default(),
+            growth: Default::default(),
+            motion_top: Default::default(),
+        }
+    }
+
+    /// Keep this handle until both startup readers have started. Only
+    /// loads for this registry and resource directory can share a table.
+    pub fn share_during_boot(
+        registry: &BlockRegistry,
+        root: &Path,
+        report: Arc<serde_json::Value>,
+    ) -> Arc<BehaviourLoad> {
+        let mut active = registry
+            .boot_tables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(load) = active.upgrade().filter(|load| load.root == root) {
+            return load;
+        }
+        let load = Arc::new(BehaviourLoad {
+            root: root.to_owned(),
+            report,
+            tables: Default::default(),
+        });
+        *active = Arc::downgrade(&load);
+        load
+    }
+
     /// Load from a prepared client resource directory (`.local/horizon-client/<version>`).
     pub fn load(registry: &BlockRegistry, resources_dir: &Path) -> io::Result<Self> {
         data::load(registry, resources_dir)

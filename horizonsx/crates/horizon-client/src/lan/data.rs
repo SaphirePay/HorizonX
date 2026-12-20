@@ -118,7 +118,11 @@ fn walk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Value>) {
     for entry in read.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() {
+        let directory = entry.file_type().map_or_else(
+            |_| path.is_dir(),
+            |ty| ty.is_dir() || (ty.is_symlink() && path.is_dir()),
+        );
+        if directory {
             walk(&path, &format!("{prefix}{name}/"), out);
         } else if let Some(stem) = name.strip_suffix(".json")
             && let Ok(text) = std::fs::read_to_string(&path)
@@ -477,8 +481,8 @@ impl SyncData {
 
     /// TagNetworkSerialization.serializeTagsToNetwork from the tag files.
     fn load_tags(root: &Path, builtin: &Builtin, dynamic: &Dynamic) -> UpdateTags {
+        use rayon::prelude::*;
         let tag_root = root.join("tags");
-        let mut registries = Vec::new();
         let mut keys: Vec<String> = builtin
             .registries
             .keys()
@@ -486,35 +490,37 @@ impl SyncData {
             .cloned()
             .collect();
         keys.sort();
-        for key in keys {
-            let dir = tag_root.join(key.trim_start_matches("minecraft:"));
-            if !dir.is_dir() {
-                continue;
-            }
-            let mut files = BTreeMap::new();
-            walk(&dir, "", &mut files);
-            if files.is_empty() {
-                continue;
-            }
-            let Some(names) = Self::registry_names(builtin, dynamic, &key) else {
-                continue;
-            };
-            let mut tags = Vec::new();
-            for name in files.keys() {
-                let mut ids = Vec::new();
-                let mut seen = HashSet::new();
-                Self::expand(&files, name, &names, &mut ids, &mut seen);
-                tags.push(TagEntry {
-                    name: format!("minecraft:{name}"),
-                    ids,
-                });
-            }
-            registries.push(RegistryTags {
-                registry: key,
-                tags,
-            });
+        // Each registry expands only its own tags. Join the results in
+        // registry order, retaining the serial order inside each tag.
+        let registries: Vec<_> = keys
+            .into_par_iter()
+            .map(|key| {
+                let dir = tag_root.join(key.trim_start_matches("minecraft:"));
+                let mut files = BTreeMap::new();
+                walk(&dir, "", &mut files);
+                if files.is_empty() {
+                    return None;
+                }
+                let names = Self::registry_names(builtin, dynamic, &key)?;
+                let mut tags = Vec::new();
+                for name in files.keys() {
+                    let mut ids = Vec::new();
+                    let mut seen = HashSet::new();
+                    Self::expand(&files, name, &names, &mut ids, &mut seen);
+                    tags.push(TagEntry {
+                        name: format!("minecraft:{name}"),
+                        ids,
+                    });
+                }
+                Some(RegistryTags {
+                    registry: key,
+                    tags,
+                })
+            })
+            .collect();
+        UpdateTags {
+            registries: registries.into_iter().flatten().collect(),
         }
-        UpdateTags { registries }
     }
 
     fn expand(

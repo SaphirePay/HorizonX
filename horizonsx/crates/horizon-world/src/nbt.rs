@@ -363,6 +363,93 @@ impl ListElements<'_, '_, '_> {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+    /// Match the ordinary block-table state encoding without allocating
+    /// Java strings or maps. Only advance on a complete match. Other
+    /// encodings, duplicate keys and errors go to the regular NBT reader
+    /// with its original position, depth and allocation limits intact.
+    pub(crate) fn consume_state(
+        &mut self,
+        name: &str,
+        properties: &BTreeMap<String, String>,
+    ) -> bool {
+        fn ascii<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+            let len = u16::from_be_bytes(input.get(..2)?.try_into().ok()?) as usize;
+            let text = input.get(2..2 + len)?;
+            // ASCII except NUL is identical in Java modified UTF-8.
+            if !text.is_ascii() || text.contains(&0) {
+                return None;
+            }
+            *input = &input[2 + len..];
+            Some(text)
+        }
+
+        if self.left == 0 || self.element_id != 10 || properties.len() > 64 {
+            return false;
+        }
+        let r = &mut self.reader;
+        let nested = usize::from(!properties.is_empty());
+        // Root compound, id string, optional property compound and its
+        // string payloads. Compound key names do not count as tag nodes.
+        let nodes = 2 + nested + properties.len();
+        if self.depth + nested >= r.limits.max_depth
+            || nodes > r.limits.max_nodes.saturating_sub(r.nodes)
+        {
+            return false;
+        }
+        let end = r.bytes.len().min(r.limits.max_bytes);
+        let Some(mut input) = r
+            .bytes
+            .get(r.offset..end)
+            .and_then(|b| b.strip_prefix(b"\x08\x00\x02id"))
+        else {
+            return false;
+        };
+        if ascii(&mut input) != Some(name.as_bytes()) {
+            return false;
+        }
+        if !properties.is_empty() {
+            let Some(rest) = input.strip_prefix(b"\x0a\x00\x0aproperties") else {
+                return false;
+            };
+            input = rest;
+            let mut seen = 0u64;
+            for _ in 0..properties.len() {
+                let Some(rest) = input.strip_prefix(&[8]) else {
+                    return false;
+                };
+                input = rest;
+                let Some(key) = ascii(&mut input) else {
+                    return false;
+                };
+                let Some(value) = ascii(&mut input) else {
+                    return false;
+                };
+                let Some(i) = properties
+                    .iter()
+                    .position(|(k, v)| k.as_bytes() == key && v.as_bytes() == value)
+                else {
+                    return false;
+                };
+                let bit = 1u64 << i;
+                if seen & bit != 0 {
+                    return false;
+                }
+                seen |= bit;
+            }
+            let Some(rest) = input.strip_prefix(&[0]) else {
+                return false;
+            };
+            input = rest;
+        }
+        let Some(rest) = input.strip_prefix(&[0]) else {
+            return false;
+        };
+        r.offset = end - rest.len();
+        r.nodes += nodes;
+        self.left -= 1;
+        true
+    }
+
     /// The next element, unwrapped as [`read_named`] unwraps mixed-list
     /// elements; `None` past the last.
     pub fn next_element(&mut self) -> Result<Option<Tag>, Error> {
@@ -916,6 +1003,104 @@ mod tests {
         assert!(read_named(&hex("0a0009ff"), Limits::saved()).is_err());
         assert!(read_named(&hex("0a000003000278ff0000000700"), Limits::saved()).is_err());
     }
+    #[test]
+    fn state_scan_consumes_the_same_bytes_and_nodes_as_the_reader() {
+        // The property order in the file need not be the map's sort order.
+        let bytes = b"\x08\x00\x02id\x00\x06test:a\x0a\x00\x0aproperties\x08\x00\x01b\x00\x011\x08\x00\x01a\x00\x012\x00\x00";
+        let props = BTreeMap::from([
+            ("a".to_owned(), "2".to_owned()),
+            ("b".to_owned(), "1".to_owned()),
+        ]);
+        let limits = Limits {
+            max_nodes: 5,
+            max_depth: 4,
+            max_bytes: bytes.len(),
+        };
+        let attempt = |input: &[u8], limits: Limits, matches: bool| {
+            let mut reader = Reader {
+                bytes: input,
+                offset: 0,
+                limits,
+                nodes: 0,
+                stream: None,
+            };
+            let mut list = ListElements {
+                reader: &mut reader,
+                element_id: 10,
+                depth: 2,
+                len: 1,
+                left: 1,
+            };
+            assert_eq!(list.consume_state("test:a", &props), matches);
+            if matches {
+                assert_eq!(
+                    (list.reader.offset, list.reader.nodes, list.left),
+                    (bytes.len(), 5, 0)
+                );
+                assert!(list.next_element().unwrap().is_none());
+            } else {
+                assert_eq!(
+                    (list.reader.offset, list.reader.nodes, list.left),
+                    (0, 0, 1)
+                );
+            }
+            let mut plain = Reader {
+                bytes: input,
+                offset: 0,
+                limits,
+                nodes: 0,
+                stream: None,
+            };
+            let expected = plain.payload(10, 2);
+            if matches {
+                assert!(expected.is_ok());
+            } else {
+                assert_eq!(list.next_element(), expected.map(Some));
+            }
+            assert_eq!(
+                (list.reader.offset, list.reader.nodes),
+                (plain.offset, plain.nodes)
+            );
+        };
+        attempt(bytes, limits, true);
+        for end in 0..bytes.len() {
+            attempt(&bytes[..end], limits, false);
+            attempt(
+                bytes,
+                Limits {
+                    max_bytes: end,
+                    ..limits
+                },
+                false,
+            );
+        }
+        attempt(
+            bytes,
+            Limits {
+                max_nodes: 4,
+                ..limits
+            },
+            false,
+        );
+        attempt(
+            bytes,
+            Limits {
+                max_depth: 3,
+                ..limits
+            },
+            false,
+        );
+        let mut duplicate = bytes.to_vec();
+        let last = bytes.len() - 9;
+        duplicate[last..last + 7].copy_from_slice(&bytes[last - 7..last]);
+        attempt(&duplicate, limits, false);
+        let mut wrong = bytes.to_vec();
+        wrong[11] = b'z';
+        attempt(&wrong, limits, false);
+        wrong[11] = 0xff;
+        attempt(&wrong, limits, false);
+    }
+
     #[test]
     fn streamed_lists_reach_the_visitor_and_stay_empty_in_the_tree() {
         let list = |n: i32| Tag::List((0..n).map(Tag::Int).collect());

@@ -1,6 +1,6 @@
 //! Behaviour tables built once from the pinned client resources.
 use super::{
-    Behaviours, GameplayStateSource,
+    BehaviourTables, Behaviours, GameplayStateSource,
     classes::{Class, ClassSet, Interface},
     states::{BlockId, PropKey, StateTable},
 };
@@ -665,6 +665,23 @@ fn cached(
     root: &Path,
     build: impl FnOnce() -> io::Result<Behaviours>,
 ) -> io::Result<Behaviours> {
+    if let Some(active) = active_load(registry, root) {
+        let mut tables = active.tables.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ready) = tables.as_ref() {
+            return Ok(Behaviours::from_tables(ready.clone()));
+        }
+        let loaded = load_or_build(registry, root, build)?;
+        *tables = Some(loaded.tables.clone());
+        return Ok(loaded);
+    }
+    load_or_build(registry, root, build)
+}
+
+fn load_or_build(
+    registry: &BlockRegistry,
+    root: &Path,
+    build: impl FnOnce() -> io::Result<Behaviours>,
+) -> io::Result<Behaviours> {
     if let Some(behaviours) = cache::load(registry, root) {
         return Ok(behaviours);
     }
@@ -673,7 +690,19 @@ fn cached(
     Ok(behaviours)
 }
 
+fn active_load(registry: &BlockRegistry, root: &Path) -> Option<Arc<super::BehaviourLoad>> {
+    registry
+        .boot_tables
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .upgrade()
+        .filter(|load| load.root == root)
+}
+
 fn load_uncached(registry: &BlockRegistry, root: &Path) -> io::Result<Behaviours> {
+    if let Some(active) = active_load(registry, root) {
+        return build_with_behaviour_json(registry, root, &active.report);
+    }
     let behaviour = read_json(&root.join("block-behaviours.json"))?;
     build_with_behaviour_json(registry, root, &behaviour)
 }
@@ -1107,7 +1136,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             }
         }
     }
-    Ok(Behaviours {
+    Ok(Behaviours::from_tables(Arc::new(BehaviourTables {
         table,
         props,
         named,
@@ -1122,10 +1151,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
         potted_by_content,
         liquid_blocks,
         dynamic,
-        occlusion_cache: Default::default(),
-        growth: Default::default(),
-        motion_top: Default::default(),
-    })
+    })))
 }
 
 pub(super) fn potted_by_content(

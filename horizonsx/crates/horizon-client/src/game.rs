@@ -19090,7 +19090,7 @@ struct CoreTables {
 }
 /// The block facts and the tables read from them.
 struct GameplayTables {
-    behaviour_json: serde_json::Value,
+    behaviour_json: Arc<serde_json::Value>,
     facts: BlockFacts,
     gameplay_projection: Vec<horizon_client::blocks::GameplayProjection>,
     light: LightTables,
@@ -19112,12 +19112,22 @@ fn load_core(
     early: bool,
     progress: &Progress,
 ) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
-    let assets = match horizon_client::telemetry::boot_timed("assets", || Assets::load(root)) {
+    // The dedicated server needs the same report in the game and in
+    // terrain generation. Parse it while the registry is being read.
+    let (assets, report) = std::thread::scope(|scope| {
+        let report = early.then(|| scope.spawn(|| behaviour_report(root)));
+        let assets = horizon_client::telemetry::boot_timed("assets", || Assets::load(root));
+        (assets, report.map(|handle| handle.join().unwrap_or_else(|e| std::panic::resume_unwind(e))))
+    });
+    let assets = match assets {
         Ok(assets) => assets,
         Err(e) => return Ok(Err(e.to_string())),
     };
     progress.set(1);
     let registry = assets.registry;
+    // The generator and the game resolve the same block rules in parallel.
+    let _shared_tables = report.as_ref().and_then(|r| r.as_ref().ok())
+        .map(|data| Behaviours::share_during_boot(registry, root, data.clone()));
     // A dedicated server's world data (its worldgen, decoration and loot tables: half a second) reads only the
     // registry and the biomes: it starts now, beside the rest of the load, not after the core tables.
     let early_biomes = if early {
@@ -19132,6 +19142,13 @@ fn load_core(
     let (render, gameplay, visibility, biomes, environment, collision) =
         std::thread::scope(|scope| {
             let assets = &assets;
+            if early {
+                scope.spawn(|| {
+                    horizon_client::telemetry::boot_timed("command inputs", || {
+                        chat::preload_registry_inputs(root, registry)
+                    });
+                });
+            }
             let render = Step::spawn(scope, parallel, move || {
                 // A server reads no block sprites' pixels, which only the
                 // renderer draws (32 MB).
@@ -19170,7 +19187,7 @@ fn load_core(
             let collision = Step::spawn(scope, parallel, || {
                 horizon_client::telemetry::boot_timed("collision", || collisions::load(root, registry)).map_err(|e| e.to_string())
             });
-            let gameplay = gameplay_tables(root, assets, parallel, early, progress);
+            let gameplay = gameplay_tables(root, assets, parallel, report, progress);
             (
                 render.join(),
                 gameplay,
@@ -19198,19 +19215,24 @@ fn load_core(
         render,
     }))
 }
+fn behaviour_report(root: &std::path::Path) -> std::result::Result<Arc<serde_json::Value>, String> {
+    horizon_client::telemetry::boot_timed("behaviour json", || {
+        let bytes = std::fs::read(root.join("block-behaviours.json")).map_err(|e| e.to_string())?;
+        serde_json::from_slice(&bytes).map(Arc::new).map_err(|e| e.to_string())
+    })
+}
+
 /// The block facts, then the light tables beside the motion tables, which
 /// both read them.
 fn gameplay_tables(
     root: &std::path::Path,
     assets: &Assets,
     parallel: bool,
-    early: bool,
+    report: Option<std::result::Result<Arc<serde_json::Value>, String>>,
     progress: &Progress,
 ) -> std::result::Result<GameplayTables, String> {
-    let behaviour_json: serde_json::Value = horizon_client::telemetry::boot_timed("behaviour json", || serde_json::from_reader(std::io::BufReader::new(
-        std::fs::File::open(root.join("block-behaviours.json")).map_err(|e| e.to_string())?,
-    ))
-    .map_err(|e| e.to_string()))?;
+    let early = report.is_some();
+    let behaviour_json = report.unwrap_or_else(|| behaviour_report(root))?;
     let (facts, gameplay_projection) =
         horizon_client::telemetry::boot_timed("block facts", || BlockFacts::load_with_projection(root, assets.registry, &behaviour_json))
             .map_err(|e| e.to_string())?;

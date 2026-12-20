@@ -23,6 +23,8 @@ pub struct BlockRegistry {
     /// States whose hash an earlier state already took (none in vanilla).
     collided: BTreeMap<BlockState, BlockStateId>,
     defaults: BTreeMap<String, BlockStateId>,
+    // Only active during a game's overlapping world and resource preloads.
+    pub(crate) boot_tables: std::sync::Mutex<std::sync::Weak<crate::level::BehaviourLoad>>,
 }
 /// The hash [`BlockRegistry`] indexes states by (fixed keys: the same in
 /// every process).
@@ -77,6 +79,27 @@ impl BlockRegistry {
     ) -> io::Result<(Self, Vec<(bool, bool)>)> {
         let facts: facts::Facts = serde_json::from_reader(io::BufReader::new(reader))
             .map_err(|e| invalid(e.to_string()))?;
+        Self::from_facts(facts)
+    }
+
+    /// A slice lets serde skip unused fields without calling a byte reader.
+    /// Keep the streaming path for larger content packs.
+    pub fn from_facts_file_with_flags(
+        mut file: std::fs::File,
+    ) -> io::Result<(Self, Vec<(bool, bool)>)> {
+        use io::Read;
+        let length = file.metadata()?.len();
+        if length > 16 * 1024 * 1024 {
+            return Self::from_facts_json_with_flags(file);
+        }
+        let mut input = Vec::with_capacity(length as usize);
+        file.read_to_end(&mut input)?;
+        let facts = serde_json::from_slice(&input).map_err(|e| invalid(e.to_string()))?;
+        drop(input);
+        Self::from_facts(facts)
+    }
+
+    fn from_facts(facts: facts::Facts) -> io::Result<(Self, Vec<(bool, bool)>)> {
         let flags = facts.states.iter().map(|r| (r.air, r.fluid)).collect();
         let states = facts.states.into_iter().map(|r| r.state).collect();
         Ok((Self::from_states(states, facts.defaults)?, flags))
@@ -91,19 +114,22 @@ impl BlockRegistry {
             ids: HashMap::with_capacity(states.len()),
             collided: BTreeMap::new(),
             defaults: BTreeMap::new(),
+            boot_tables: Default::default(),
         };
         for (i, state) in states.into_iter().enumerate() {
-            if result.id(&state).is_some() {
-                return Err(invalid("duplicate block registry state"));
-            }
             match result.ids.entry(state_key(&state)) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(i as u32);
                 }
-                std::collections::hash_map::Entry::Occupied(_) => {
-                    result
-                        .collided
-                        .insert(state.clone(), BlockStateId(i as u32));
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    if result.states[*slot.get() as usize] == state
+                        || result
+                            .collided
+                            .insert(state.clone(), BlockStateId(i as u32))
+                            .is_some()
+                    {
+                        return Err(invalid("duplicate block registry state"));
+                    }
                 }
             }
             result.states.push(state);
@@ -271,17 +297,20 @@ impl<'r> BlockTableFile<'r> {
             if states.len() != registry.len() {
                 return Err(states.error("table registry size mismatch"));
             }
-            let mut id = 0u32;
-            while let Some(tag) = states.next_element()? {
-                // Compared in place; only a state that differs is decoded, for the error it gets.
-                if !registry.state(BlockStateId(id)).is_some_and(|s| s.matches_nbt(&tag)) {
+            for expected in &registry.states {
+                if states.consume_state(&expected.name, &expected.properties) {
+                    continue;
+                }
+                let tag = states
+                    .next_element()?
+                    .ok_or_else(|| states.error("missing table state"))?;
+                if !expected.matches_nbt(&tag) {
                     let state =
                         BlockState::from_nbt(&tag).map_err(|_| states.error("invalid table state"))?;
-                    if registry.state(BlockStateId(id)) != Some(&state) {
+                    if expected != &state {
                         return Err(states.error("table state identities differ"));
                     }
                 }
-                id += 1;
             }
             Ok(())
         };
