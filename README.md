@@ -108,9 +108,9 @@ network and shows its log.
 **Schedules.** Restart every 6 hours, every 12 hours or daily, with a chat warning 5 minutes before. Backups run on
 their own and keep the newest 12.
 
-**A public address without port forwarding.** The built-in playit.gg plugin gives each server an address friends can
-join from anywhere. Turn it off on the Plugins page for a server that should only be reachable on your own network;
-it stays off until you turn it back on.
+**An optional public address without port forwarding.** New servers start with playit.gg off. To invite
+friends over the internet, enable playit.gg on the Plugins page, claim the address and add your friends
+to the server's player list.
 
 **Works with AI assistants.** HorizonX has a built-in MCP server. Connect Claude Code, Claude Desktop or Cursor in
 one click (Settings > AI assistants), then ask in plain words: make a server, add any Modrinth plugin to every server,

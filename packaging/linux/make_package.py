@@ -53,10 +53,9 @@ No screen (a headless server)
   ./HorizonX version  this copy's version
 
 Friends joining from anywhere
-  Every server gets a public address through playit.gg, with no port
-  forwarding. The first time, HorizonX shows a link to claim the address.
-  Don't want one? Turn playit off while making the server (the wizard's
-  Plugins step), or later on its Plugins page.
+  A public address is optional. To use one without port forwarding, turn
+  on playit.gg in the Plugins step or on your server's Plugins page. Open
+  the link to claim the address and add the friends you want to invite.
 
 Plugins
   28 plugins written in Rust come built in: pick them while making a server,
