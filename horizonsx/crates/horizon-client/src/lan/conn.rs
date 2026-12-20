@@ -1432,11 +1432,18 @@ struct FrameCache {
     frames: crate::fast_hash::FxHashMap<FrameKey, Arc<[u8]>>,
     order: std::collections::VecDeque<FrameKey>,
     bytes: usize,
+    last_use: Option<Instant>,
 }
 /// Let go of the compressed chunk frames kept for other players (up to [`SHARED_FRAME_BYTES`]),
 /// when nobody is online to be sent them; the bytes let go of.
 pub fn forget_shared_frames() -> usize {
     SharedFrames::get().clear()
+}
+
+/// Stop retaining a join burst once all nearby clients have their views.
+/// Called by the dedicated server, never by individual region workers.
+pub fn retire_idle_frames() {
+    SharedFrames::get().retire_idle(Instant::now());
 }
 
 /// Owned by a connection's write loop, including error and timeout exits.
@@ -1466,6 +1473,40 @@ impl SharedFrames {
         old.bytes
     }
 
+    fn retire_idle(&self, now: Instant) {
+        let Ok(mut cache) = self.frames.try_lock() else {
+            return;
+        };
+        if !cache
+            .last_use
+            .is_some_and(|last| now.saturating_duration_since(last) >= Duration::from_secs(10))
+        {
+            return;
+        }
+        // Bound the work per tick and release buffers after dropping the
+        // lock. A writer that already has a frame keeps its own Arc.
+        let mut retired = Vec::new();
+        let mut bytes = 0;
+        for _ in 0..64 {
+            let Some(key) = cache.order.pop_front() else {
+                break;
+            };
+            if let Some(frame) = cache.frames.remove(&key) {
+                cache.bytes -= frame.len();
+                bytes += frame.len();
+                retired.push(frame);
+                if bytes >= 512 * 1024 {
+                    break;
+                }
+            }
+        }
+        if cache.order.is_empty() {
+            *cache = FrameCache::default();
+        }
+        drop(cache);
+        drop(retired);
+    }
+
     fn get() -> &'static Self {
         static FRAMES: std::sync::OnceLock<SharedFrames> = std::sync::OnceLock::new();
         FRAMES.get_or_init(|| Self::new(SHARED_FRAME_BYTES))
@@ -1489,8 +1530,12 @@ impl SharedFrames {
             threshold,
         );
         let cache = || self.frames.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(contents) = cache().frames.get(&key) {
-            return Ok(contents.clone());
+        {
+            let mut cache = cache();
+            if let Some(contents) = cache.frames.get(&key).cloned() {
+                cache.last_use = Some(Instant::now());
+                return Ok(contents);
+            }
         }
         let contents: Arc<[u8]> = horizon_protocol::frame::contents(body, Some(threshold))?.into();
         let mut cache = cache();
@@ -1498,6 +1543,7 @@ impl SharedFrames {
         if !self.shared() {
             return Ok(contents);
         }
+        cache.last_use = Some(Instant::now());
         if cache.frames.insert(key, contents.clone()).is_none() {
             cache.order.push_back(key);
             cache.bytes += contents.len();
@@ -1831,6 +1877,29 @@ mod tests {
         assert!(frames.frames.lock().unwrap().frames.is_empty());
         drop(first);
         assert_eq!(frames.writers.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn idle_frames_retire_in_batches_and_resume_on_demand() {
+        let frames = SharedFrames::new(SHARED_FRAME_BYTES);
+        let _writers = [frames.register(), frames.register()];
+        let held = frames.contents(&[0; 9000], 256).unwrap();
+        for n in 1..80u8 {
+            frames.contents(&[n; 9000], 256).unwrap();
+        }
+        let start = Instant::now();
+        frames.retire_idle(start);
+        assert_eq!(frames.frames.lock().unwrap().order.len(), 80);
+        frames.retire_idle(start + Duration::from_secs(11));
+        assert_eq!(frames.frames.lock().unwrap().order.len(), 16);
+        let retransmit = frames.contents(&[0; 9000], 256).unwrap();
+        assert_eq!(held, retransmit);
+        assert!(!Arc::ptr_eq(&held, &retransmit));
+        frames.retire_idle(Instant::now());
+        assert_eq!(frames.frames.lock().unwrap().order.len(), 17);
+        frames.retire_idle(Instant::now() + Duration::from_secs(11));
+        assert_eq!(frames.frames.lock().unwrap().bytes, 0);
+        assert!(frames.shared());
     }
 
     #[test]

@@ -2911,8 +2911,14 @@ impl Game<'_> {
         let mode = MODE.get_or_init(|| {
             std::env::var("HORIZON_COOL_CHUNKS").ok().map(|v| v.trim() == "1")
         });
-        if single_region && *mode != Some(false) && !self.pregen_runs_here() {
-            self.streaming.compact_idle_border(horizon_client::vanillagen::compact_proto);
+        // Streaming belongs to the main server even with separated
+        // players. Region workers read only a snapshot of section masks.
+        if !self.region_worker && !self.pregen_runs_here() {
+            horizon_client::lan::conn::retire_idle_frames();
+            if *mode != Some(false) {
+                self.streaming
+                    .compact_idle_border(horizon_client::vanillagen::compact_proto);
+            }
         }
         let automatic = single_region
             && !self.region_worker

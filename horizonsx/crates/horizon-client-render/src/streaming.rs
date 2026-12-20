@@ -298,6 +298,8 @@ impl Ord for Queued {
 struct WorkQueue {
     jobs: Mutex<BinaryHeap<Queued>>,
     ready: Condvar,
+    /// Workers that released this queue's buffers and have taken no job since.
+    released: AtomicUsize,
 }
 
 struct Shared {
@@ -313,9 +315,6 @@ struct Shared {
     /// Only workers use this pool; frames never wait for its lock. Retaining
     /// cleared buffers avoids racing the renderer for the process heap.
     meshes: Mutex<MeshPool>,
-    /// Workers that have freed their buffers ([`IDLE_RELEASE`]) and taken no
-    /// job since: the last of them gives the freed memory back to the OS.
-    released: AtomicUsize,
 }
 #[derive(Default)]
 struct MeshPool {
@@ -794,7 +793,6 @@ impl Streaming {
             context: RwLock::new(context.clone()),
             done: Mailbox::default(),
             meshes: Mutex::new(MeshPool::default()),
-            released: AtomicUsize::new(0),
         });
         let workers = threads.max(1);
         let light_tables = context.light.clone();
@@ -821,6 +819,7 @@ impl Streaming {
                         // Ticks and frames come first (horizon_threads).
                         horizon_threads::behind_server();
                         let tasks = if helper { &shared.light } else { &shared.work };
+                        let pool_size = if helper { total - workers } else { workers };
                         let mut worker = None;
                         // The face visibility table and its occlusion cache stay with
                         // the worker across mesh jobs, like vanilla's per-thread cache:
@@ -837,7 +836,7 @@ impl Streaming {
                                     }
                                     if let Some(job) = queue.pop() {
                                         if released {
-                                            shared.released.fetch_sub(1, Ordering::Relaxed);
+                                            tasks.released.fetch_sub(1, Ordering::Relaxed);
                                         }
                                         break job.job;
                                     }
@@ -857,8 +856,12 @@ impl Streaming {
                                         }
                                         continue;
                                     }
-                                    let (woken, wait) =
-                                        tasks.ready.wait_timeout(queue, IDLE_RELEASE).unwrap();
+                                    let (woken, wait) = tasks
+                                        .ready
+                                        .wait_timeout_while(queue, IDLE_RELEASE, |jobs| {
+                                            jobs.is_empty() && !shared.stop.load(Ordering::Relaxed)
+                                        })
+                                        .unwrap();
                                     queue = woken;
                                     if wait.timed_out() && queue.is_empty() {
                                         // A server nobody is on, a client standing still:
@@ -874,23 +877,21 @@ impl Streaming {
                                         mesh_scratch = MeshScratch::default();
                                         released = true;
                                         horizon_threads::collect_this_thread();
-                                        // The allocator keeps freed pages until memory
-                                        // runs short: once every worker has freed its own,
-                                        // hand them back.
-                                        if shared.released.fetch_add(1, Ordering::Relaxed) + 1
-                                            == total
+                                        // A light update or a save should not keep all the
+                                        // terrain caches alive. Retire each pool independently.
+                                        if tasks.released.fetch_add(1, Ordering::Relaxed) + 1
+                                            == pool_size
                                         {
-                                            // No worker needs retained mesh capacity now.
-                                            // Drop it outside the pool lock before asking
-                                            // the allocator to return freed pages.
-                                            let meshes =
-                                                std::mem::take(&mut *shared.meshes.lock().unwrap());
-                                            drop(meshes);
-                                            // Once generation has settled the large light buffers
-                                            // are idle too, even with players still connected.
-                                            if decorates {
+                                            if helper {
                                                 crate::light::release_scratch();
-                                                generator.pool_idle();
+                                            } else {
+                                                let meshes = std::mem::take(
+                                                    &mut *shared.meshes.lock().unwrap(),
+                                                );
+                                                drop(meshes);
+                                                if decorates {
+                                                    generator.pool_idle();
+                                                }
                                             }
                                             horizon_threads::release_free_memory();
                                         }
@@ -1454,7 +1455,11 @@ impl Streaming {
     /// generation buffers need not stay resident. Touch only protos owned by
     /// this thread, once per idle period, with bounded work on each tick.
     pub fn compact_idle_border(&mut self, mut compact: impl FnMut(&mut Proto)) {
-        if self.shared.released.load(Ordering::Relaxed) != self.threads.len() || self.busy() {
+        if self.shared.work.released.load(Ordering::Relaxed) != self.workers
+            || !self.generating.is_empty()
+            || self.decorating != 0
+            || !self.finishing.is_empty()
+        {
             self.idle_border = None;
             return;
         }
@@ -1463,7 +1468,10 @@ impl Streaming {
             return;
         }
         let started = std::time::Instant::now();
-        for _ in 0..4 {
+        // Several players can leave a much larger ring. Use spare time
+        // inside the same one-millisecond budget while it drains.
+        let limit = if todo.len() > 256 { 16 } else { 4 };
+        for _ in 0..limit {
             let Some(key) = todo.pop() else { break };
             if let Some(Some(proto)) = self.protos.get_mut(&key) {
                 compact(proto);
