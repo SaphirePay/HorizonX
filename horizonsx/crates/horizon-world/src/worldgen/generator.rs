@@ -1050,6 +1050,13 @@ impl<R: RandomSource> Pipeline<R>
 where
     R::Positional: Clone + Send + Sync,
 {
+    fn clear_sample_buffers(&self) {
+        // Drop buffers after releasing the locks in case another worker
+        // has started a new column. The seed determines both caches.
+        let _biomes = std::mem::take(&mut *self.biome_cache.lock().unwrap());
+        let _carvers = std::mem::take(&mut *self.carver_cache.lock().unwrap());
+    }
+
     fn new(
         data: Arc<GeneratorData>,
         seed: i64,
@@ -2588,13 +2595,16 @@ where
         }
     }
     fn release_samples(&self) {
-        // Drop buffers after releasing the locks in case another worker
-        // has started a new column. The seed determines both caches.
-        let _biomes = std::mem::take(&mut *self.biome_cache.lock().unwrap());
-        let _carvers = std::mem::take(&mut *self.carver_cache.lock().unwrap());
+        self.clear_sample_buffers();
+        if let Some(structures) = &self.structures {
+            // Drop derived pools first. An unfinished start holds the
+            // templates it still needs, including its placement state.
+            structures.registry.pools.forget_decoded();
+            structures.resources.drop_unused_templates();
+        }
     }
     fn trim_caches(&self, generated: &dyn Fn(i32, i32) -> bool) -> String {
-        self.release_samples();
+        self.clear_sample_buffers();
         if let Some(structures) = &self.structures {
             // Starts first: the settled ones free the templates their pieces held.
             let (starts, kept) = structures.forget_settled_starts(generated);

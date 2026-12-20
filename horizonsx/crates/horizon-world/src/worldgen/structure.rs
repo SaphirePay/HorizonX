@@ -298,6 +298,14 @@ impl std::fmt::Debug for StructureResources {
     }
 }
 impl StructureResources {
+    /// Evict only the cache's private copies after generation settles. A
+    /// start may still need the same template when a player keeps exploring.
+    pub(super) fn drop_unused_templates(&self) {
+        self.templates.write().unwrap().retain(|_, template| {
+            template.as_ref().is_some_and(|t| Arc::strong_count(t) > 1)
+        });
+    }
+
     /// Let go of the loaded templates: read again from their files when next asked for. Pieces already built
     /// keep the templates they hold.
     /// Let go of the loaded templates; how many there were, and how many of them something else still holds.
