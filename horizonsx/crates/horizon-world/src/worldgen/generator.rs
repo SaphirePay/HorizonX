@@ -1382,6 +1382,7 @@ where
                 Ok(id)
             })
             .map_err(stage("biomes"))?;
+        chunk.compact();
         let chunk = Arc::new(chunk);
         self.biome_cache.lock().unwrap().insert((pos.x, pos.z), chunk.clone());
         Ok(Some(chunk))
@@ -1501,9 +1502,8 @@ where
                 None => self.biome_chunk(worker, around(i as i32))?,
             };
             {
-                let mut section = 0;
                 let mut last = None;
-                while let Some(biomes) = chunk.section(section) {
+                for biomes in chunk.stored_sections() {
                     for &id in biomes {
                         if last == Some(id) {
                             continue;
@@ -1515,7 +1515,6 @@ where
                         }
                         seen[word] |= 1 << (id.0 % 64);
                     }
-                    section += 1;
                 }
                 neighbors.push((*chunk).clone());
             }

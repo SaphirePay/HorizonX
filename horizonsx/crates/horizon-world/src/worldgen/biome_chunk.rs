@@ -4,14 +4,26 @@ use horizon_core::{
     biome::BiomeZoom,
     position::{BlockPos, ChunkPos},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 #[derive(Clone, Debug)]
 pub struct BiomeChunk<T> {
     position: ChunkPos,
     min_y: i32,
     height: i32,
-    sections: Vec<[T; 64]>,
+    // Adjacent generators borrow the same nine columns. A later biome
+    // fill must not mutate any of those snapshots.
+    storage: Arc<Sections<T>>,
+}
+
+#[derive(Clone, Debug)]
+struct Sections<T> {
+    values: Vec<[T; 64]>,
+    // Empty while filling. Repeated rows are folded after generation.
+    slots: Box<[u16]>,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum BiomeFillError<E> {
@@ -30,7 +42,8 @@ impl<E: std::error::Error + 'static> std::error::Error for BiomeFillError<E> {}
 impl<T> BiomeChunk<T> {
     /// The heap bytes its quart cells hold (memory reports).
     pub fn heap_bytes(&self) -> usize {
-        self.sections.capacity() * std::mem::size_of::<[T; 64]>()
+        self.storage.values.capacity() * std::mem::size_of::<[T; 64]>()
+            + std::mem::size_of_val(&*self.storage.slots)
     }
 }
 impl<T: Clone> BiomeChunk<T> {
@@ -47,13 +60,54 @@ impl<T: Clone> BiomeChunk<T> {
             position,
             min_y,
             height,
-            sections: (0..height / 16)
-                .map(|_| std::array::from_fn(|_| default.clone()))
-                .collect(),
+            storage: Arc::new(Sections {
+                values: (0..height / 16)
+                    .map(|_| std::array::from_fn(|_| default.clone()))
+                    .collect(),
+                slots: Box::default(),
+            }),
         })
     }
+    /// Cache identical vertical neighbours once, retaining the original
+    /// quart order and all 64 values of every distinct section.
+    pub(super) fn compact(&mut self)
+    where
+        T: Eq,
+    {
+        let data = Arc::make_mut(&mut self.storage);
+        let count = data.values.len();
+        if count < 2 || count > u16::MAX as usize || !data.slots.is_empty() {
+            return;
+        }
+        let mut slots = vec![0; count];
+        let mut last = 0;
+        for (i, slot) in slots.iter_mut().enumerate().skip(1) {
+            if data.values[i] != data.values[last] {
+                last += 1;
+                data.values.swap(last, i);
+            }
+            *slot = last as u16;
+        }
+        if last + 1 < count {
+            data.values.truncate(last + 1);
+            data.values.shrink_to_fit();
+            data.slots = slots.into_boxed_slice();
+        }
+    }
+
+    /// For set membership only. Visiting the retained rows suffices to
+    /// find every biome in the column.
+    pub(super) fn stored_sections(&self) -> &[[T; 64]] {
+        &self.storage.values
+    }
+
     pub fn section(&self, index: usize) -> Option<&[T; 64]> {
-        self.sections.get(index)
+        let slot = if self.storage.slots.is_empty() {
+            index
+        } else {
+            usize::from(*self.storage.slots.get(index)?)
+        };
+        self.storage.values.get(slot)
     }
     /// Vanilla clamps quart Y to the chunk and wraps X/Z to the local 4×4 grid.
     /// The caller is responsible for selecting the chunk containing X/Z.
@@ -61,7 +115,7 @@ impl<T: Clone> BiomeChunk<T> {
         let bottom = self.min_y >> 2;
         let y = quart[1].clamp(bottom, bottom + (self.height >> 2) - 1);
         let section = ((y - bottom) >> 2) as usize;
-        &self.sections[section][index(quart[0], y, quart[2])]
+        &self.section(section).expect("clamped biome section")[index(quart[0], y, quart[2])]
     }
     /// The quart Ys `noise_biome` clamps to: the lowest and the highest.
     pub fn quart_range(&self) -> (i32, i32) {
@@ -105,11 +159,23 @@ impl<T: Clone> BiomeChunk<T> {
         if min_y < self.min_y || max_y >= self.min_y + self.height || min_y > max_y {
             return Err(BiomeFillError::InvalidBounds);
         }
+        if !self.storage.slots.is_empty() {
+            let values = self
+                .storage
+                .slots
+                .iter()
+                .map(|&slot| self.storage.values[usize::from(slot)].clone())
+                .collect();
+            self.storage = Arc::new(Sections {
+                values,
+                slots: Box::default(),
+            });
+        }
         let x = self.position.x.wrapping_shl(4) >> 2;
         let z = self.position.z.wrapping_shl(4) >> 2;
         for section_y in (min_y >> 4)..=(max_y >> 4) {
             let section = (section_y - (self.min_y >> 4)) as usize;
-            let mut values = self.sections[section].clone();
+            let mut values = self.storage.values[section].clone();
             for dx in 0..4 {
                 for dy in 0..4 {
                     for dz in 0..4 {
@@ -123,7 +189,7 @@ impl<T: Clone> BiomeChunk<T> {
                     }
                 }
             }
-            self.sections[section] = values;
+            Arc::make_mut(&mut self.storage).values[section] = values;
         }
         Ok(())
     }
@@ -205,12 +271,50 @@ impl<T: Clone> BiomeRegion<T> {
     {
         Ok(self
             .chunk(p)?
-            .sections
+            .stored_sections()
             .iter()
             .flatten()
             .cloned()
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+
+    #[test]
+    fn shared_rows_preserve_quarts_and_partial_refills() {
+        let mut chunk = BiomeChunk::new(ChunkPos::new(0, 0), -32, 128, 0u32).unwrap();
+        let labels = [8, 8, 5, 7, 7, 8, 8, 8];
+        chunk
+            .fill(-32, 95, |[x, y, z]| {
+                Ok::<_, ()>(labels[((y + 8) >> 2) as usize] * 100 + index(x, y, z) as u32)
+            })
+            .unwrap();
+        let dense = chunk.clone();
+        chunk.compact();
+        assert_eq!(chunk.stored_sections().len(), 4);
+        assert!(chunk.heap_bytes() < dense.heap_bytes());
+        assert_eq!(chunk.section(8), None);
+        for i in 0..8 {
+            assert_eq!(chunk.section(i), dense.section(i));
+        }
+        for y in -12..30 {
+            for x in -2..5 {
+                assert_eq!(chunk.noise_biome([x, y, 3]), dense.noise_biome([x, y, 3]));
+            }
+        }
+        let snapshot = chunk.clone();
+        assert!(Arc::ptr_eq(&chunk.storage, &snapshot.storage));
+        let result = chunk.fill(-16, 15, |[_, y, _]| if y == 1 { Err(()) } else { Ok(5) });
+        assert!(matches!(result, Err(BiomeFillError::Resolve(()))));
+        assert_eq!(chunk.section(1), Some(&[5; 64]));
+        assert_eq!(chunk.section(2), dense.section(2));
+        assert_eq!(chunk.section(0), dense.section(0));
+        assert_eq!(snapshot.section(1), dense.section(1));
+        assert!(!Arc::ptr_eq(&chunk.storage, &snapshot.storage));
     }
 }
