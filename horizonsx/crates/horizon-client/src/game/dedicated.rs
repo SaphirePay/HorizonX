@@ -1060,6 +1060,7 @@ impl Game<'_> {
         // cache release. Never do this on a busy start or after a short
         // player disconnect. Respect servers that disable empty pauses.
         let mut cold_start = cfg!(windows) && pause_after > 0;
+        let mut pending_trim = None;
         let idle_timeout = props.player_idle_timeout;
         let mut next = Instant::now();
         self.fns.permission = Some(props.function_permission_level.clamp(0, 4) as u8);
@@ -1093,6 +1094,7 @@ impl Game<'_> {
                 state.quiet_ticks = 0;
                 state.released_at = 0;
                 cold_start = false;
+                pending_trim = None;
             }
             // While paused the chunks on their way don't advance: release then too (what is let go of is
             // safe with chunks in flight, they only refill it).
@@ -1106,7 +1108,7 @@ impl Game<'_> {
                     && state.empty_ticks < pause_after
                     && self.streaming.forced.is_empty()
                 {
-                    horizon_threads::trim_working_set();
+                    pending_trim = Some(Instant::now());
                 }
             }
             let paused = pause_after > 0 && state.empty_ticks >= pause_after;
@@ -1122,6 +1124,20 @@ impl Game<'_> {
                 // MinecraftServer.autoSave: nothing is written while `save-off` holds.
                 if state.autosave {
                     self.save_game()?;
+                }
+                if cfg!(windows) {
+                    pending_trim = Some(Instant::now());
+                }
+            }
+            // Let the worker cleanup and autosave finish touching heap pages
+            // before returning them to Windows. Rejoining cancels this above.
+            if pending_trim.is_some_and(|since| {
+                since.elapsed() >= horizon_client_render::streaming::IDLE_RELEASE
+            }) && (paused || !self.streaming.busy())
+            {
+                pending_trim = None;
+                if self.streaming.forced.is_empty() {
+                    horizon_threads::trim_working_set();
                 }
             }
             // MinecraftServer.tickServer: while paused only the connections run.

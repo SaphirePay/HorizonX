@@ -119,7 +119,6 @@ V2_FORMS = {
                     self.save_game()?;
                 }
                 horizon_threads::release_free_memory();
-                horizon_threads::trim_working_set();
 '''),
     # HorizonsX 11-07: rows whose text V2 changed since (11-06 16:20 onwards): the same change on today's text.
     # Spawning walks each player chunk once (34e43cef9): once for each chunk and plugin reach, so a player whose
