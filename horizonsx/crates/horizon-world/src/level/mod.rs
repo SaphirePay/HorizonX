@@ -707,7 +707,7 @@ pub struct BehaviourTables {
 /// weak reference and later loads can read changed resources as usual.
 pub struct BehaviourLoad {
     root: std::path::PathBuf,
-    report: Arc<serde_json::Value>,
+    report: Option<Arc<serde_json::Value>>,
     tables: std::sync::Mutex<Option<Arc<BehaviourTables>>>,
 }
 
@@ -745,7 +745,7 @@ impl Behaviours {
     pub fn share_during_boot(
         registry: &BlockRegistry,
         root: &Path,
-        report: Arc<serde_json::Value>,
+        report: Option<Arc<serde_json::Value>>,
     ) -> Arc<BehaviourLoad> {
         let mut active = registry
             .boot_tables
@@ -761,6 +761,11 @@ impl Behaviours {
         });
         *active = Arc::downgrade(&load);
         load
+    }
+
+    /// Start validating the inputs while the independent core tables load.
+    pub fn preload_sources(root: &Path) {
+        data::preload_sources(root);
     }
 
     /// Load from a prepared client resource directory (`.local/horizon-client/<version>`).

@@ -24,7 +24,7 @@ use std::{
 mod cache;
 #[path = "data/gameplay.rs"]
 pub mod gameplay;
-pub(super) use cache::set_dir as set_cache_dir;
+pub(super) use cache::{preload_sources, set_dir as set_cache_dir};
 
 /// Per-state flags read from vanilla accessors over an empty level.
 pub mod state_flags {
@@ -700,8 +700,10 @@ fn active_load(registry: &BlockRegistry, root: &Path) -> Option<Arc<super::Behav
 }
 
 fn load_uncached(registry: &BlockRegistry, root: &Path) -> io::Result<Behaviours> {
-    if let Some(active) = active_load(registry, root) {
-        return build_with_behaviour_json(registry, root, &active.report);
+    if let Some(active) = active_load(registry, root)
+        && let Some(report) = &active.report
+    {
+        return build_with_behaviour_json(registry, root, report);
     }
     let behaviour = read_json(&root.join("block-behaviours.json"))?;
     build_with_behaviour_json(registry, root, &behaviour)

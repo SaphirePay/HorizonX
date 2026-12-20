@@ -158,10 +158,9 @@ fn fingerprint(registry: &BlockRegistry, root: &Path) -> io::Result<[u8; 32]> {
             .state(BlockStateId(index as u32))
             .ok_or_else(|| invalid("missing registry state"))?;
         hash_str(&mut hasher, &state.name);
-        let mut props: Vec<_> = state.properties.iter().collect();
-        props.sort_by_key(|(key, _)| *key);
-        hasher.update((props.len() as u32).to_le_bytes());
-        for (key, value) in props {
+        // BlockProperties iterates its BTreeMap in the snapshot's key order.
+        hasher.update((state.properties.len() as u32).to_le_bytes());
+        for (key, value) in &state.properties {
             hash_str(&mut hasher, key);
             hash_str(&mut hasher, value);
         }
@@ -183,6 +182,14 @@ type Sources = (Vec<(PathBuf, u64, Option<SystemTime>)>, [u8; 32]);
 /// 70 MB again took a third of a second on a 4-thread laptop. A file whose
 /// length or modification time changed is read again.
 static SOURCES: Mutex<Vec<Sources>> = Mutex::new(Vec::new());
+
+/// Run the ordinary validation read beside the registry loader. Both
+/// cache paths still check the file stamps before reusing the result.
+pub(in crate::level) fn preload_sources(root: &Path) {
+    if DIR.get().is_some() {
+        let _ = sources_digest(root);
+    }
+}
 
 fn sources_digest(root: &Path) -> io::Result<[u8; 32]> {
     let mut paths: Vec<PathBuf> = [
@@ -234,9 +241,25 @@ fn hash_file(hasher: &mut Sha256, root: &Path, path: &Path) -> io::Result<()> {
         .strip_prefix(root)
         .map_err(|e| invalid(e.to_string()))?;
     hash_str(hasher, &relative.to_string_lossy());
-    let bytes = fs::read(path)?;
-    hasher.update((bytes.len() as u64).to_le_bytes());
-    hasher.update(bytes);
+    // The old input was the little-endian length followed by the full
+    // file. Preserve it while keeping only one buffer live per read.
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    hasher.update(length.to_le_bytes());
+    let mut buffer = vec![0; length.clamp(1, 128 * 1024) as usize];
+    let mut read = 0u64;
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        read += n as u64;
+    }
+    if read != length {
+        return Err(invalid("source file changed during snapshot validation"));
+    }
     Ok(())
 }
 
@@ -852,6 +875,22 @@ mod tests {
     }
 
     #[test]
+    fn streamed_source_check_preserves_the_snapshot_format() {
+        let Some(root) = fixture() else { return };
+        for path in ["gameplay-facts.json", "block-tags.json"] {
+            let file = root.0.join(path);
+            let mut streamed = Sha256::new();
+            hash_file(&mut streamed, &root.0, &file).unwrap();
+            let mut full = Sha256::new();
+            hash_str(&mut full, path);
+            let bytes = fs::read(file).unwrap();
+            full.update((bytes.len() as u64).to_le_bytes());
+            full.update(bytes);
+            assert_eq!(streamed.finalize(), full.finalize());
+        }
+    }
+
+    #[test]
     fn boot_readers_share_immutable_tables_only_inside_the_load() {
         let Some(root) = fixture() else {
             return;
@@ -859,7 +898,7 @@ mod tests {
         let registry = super::super::load_registry(&root.0).unwrap();
         let report =
             Arc::new(super::super::read_json(&root.0.join("block-behaviours.json")).unwrap());
-        let guard = Behaviours::share_during_boot(&registry, &root.0, report);
+        let guard = Behaviours::share_during_boot(&registry, &root.0, Some(report));
         let (game, generator) = std::thread::scope(|scope| {
             let task = scope.spawn(|| Behaviours::load(&registry, &root.0).unwrap());
             let game = Behaviours::load(&registry, &root.0).unwrap();

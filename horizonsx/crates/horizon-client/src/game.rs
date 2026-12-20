@@ -19090,7 +19090,7 @@ struct CoreTables {
 }
 /// The block facts and the tables read from them.
 struct GameplayTables {
-    behaviour_json: Arc<serde_json::Value>,
+    behaviour_json: Option<Arc<serde_json::Value>>,
     facts: BlockFacts,
     gameplay_projection: Vec<horizon_client::blocks::GameplayProjection>,
     light: LightTables,
@@ -19115,7 +19115,8 @@ fn load_core(
     // The dedicated server needs the same report in the game and in
     // terrain generation. Parse it while the registry is being read.
     let (assets, report) = std::thread::scope(|scope| {
-        let report = early.then(|| scope.spawn(|| behaviour_report(root)));
+        let report = (early && !BlockFacts::snapshot_present())
+            .then(|| scope.spawn(|| behaviour_report(root)));
         let assets = horizon_client::telemetry::boot_timed("assets", || Assets::load(root));
         (assets, report.map(|handle| handle.join().unwrap_or_else(|e| std::panic::resume_unwind(e))))
     });
@@ -19126,8 +19127,10 @@ fn load_core(
     progress.set(1);
     let registry = assets.registry;
     // The generator and the game resolve the same block rules in parallel.
-    let _shared_tables = report.as_ref().and_then(|r| r.as_ref().ok())
-        .map(|data| Behaviours::share_during_boot(registry, root, data.clone()));
+    let _shared_tables = early.then(|| {
+        let data = report.as_ref().and_then(|r| r.as_ref().ok()).cloned();
+        Behaviours::share_during_boot(registry, root, data)
+    });
     // A dedicated server's world data (its worldgen, decoration and loot tables: half a second) reads only the
     // registry and the biomes: it starts now, beside the rest of the load, not after the core tables.
     let early_biomes = if early {
@@ -19187,7 +19190,7 @@ fn load_core(
             let collision = Step::spawn(scope, parallel, || {
                 horizon_client::telemetry::boot_timed("collision", || collisions::load(root, registry)).map_err(|e| e.to_string())
             });
-            let gameplay = gameplay_tables(root, assets, parallel, report, progress);
+            let gameplay = gameplay_tables(root, assets, parallel, early, report, progress);
             (
                 render.join(),
                 gameplay,
@@ -19228,14 +19231,26 @@ fn gameplay_tables(
     root: &std::path::Path,
     assets: &Assets,
     parallel: bool,
+    early: bool,
     report: Option<std::result::Result<Arc<serde_json::Value>, String>>,
     progress: &Progress,
 ) -> std::result::Result<GameplayTables, String> {
-    let early = report.is_some();
-    let behaviour_json = report.unwrap_or_else(|| behaviour_report(root))?;
-    let (facts, gameplay_projection) =
-        horizon_client::telemetry::boot_timed("block facts", || BlockFacts::load_with_projection(root, assets.registry, &behaviour_json))
-            .map_err(|e| e.to_string())?;
+    // A validated snapshot already contains the gameplay projection.
+    // On a miss the normal reader still reports errors and refreshes it.
+    let (behaviour_json, facts, gameplay_projection) = horizon_client::telemetry::boot_timed(
+        "block facts",
+        || -> std::result::Result<_, String> {
+            if early && report.is_none()
+                && let Some((facts, projection)) = BlockFacts::restore_projection(root, assets.registry)
+            {
+                return Ok((None, facts, projection));
+            }
+            let report = report.unwrap_or_else(|| behaviour_report(root))?;
+            let (facts, projection) = BlockFacts::load_with_projection(root, assets.registry, &report)
+                .map_err(|e| e.to_string())?;
+            Ok((Some(report), facts, projection))
+        },
+    )?;
     horizon_client::block_contact::set_mod_blocks(
         facts
             .states
@@ -19250,7 +19265,7 @@ fn gameplay_tables(
         // A dedicated server's rest tables that read only the block facts, beside the light and motion tables
         // (and the client-side tables in `load_core`) rather than after them all.
         let early = early.then(|| {
-            let (facts, behaviour_json, gameplay_projection) = (&facts, &behaviour_json, &gameplay_projection);
+            let (facts, behaviour_json, gameplay_projection) = (&facts, behaviour_json.as_deref(), &gameplay_projection);
             scope.spawn(move || load_rest_gameplay(root, assets.registry, facts, behaviour_json, gameplay_projection, true, false, None))
         });
         let motion =
@@ -19333,6 +19348,11 @@ fn load_resources(
     };
     let (core, loaded_gui) = loop {
         let (ui, core) = std::thread::scope(|scope| {
+            if headless && parallel {
+                scope.spawn(|| horizon_client::telemetry::boot_timed("validate cache inputs", || {
+                    Behaviours::preload_sources(&root)
+                }));
+            }
             // A dedicated server (no loading screen) loads the tables that read only the block facts early.
             let core = Step::spawn(scope, parallel, || {
                 load_core(&root, headless, parallel, headless && !menu && parallel, progress)
@@ -19460,7 +19480,7 @@ fn load_resources(
                     &root,
                     &resources,
                     &assets,
-                    &behaviour_json,
+                    behaviour_json.as_deref(),
                     &gameplay_projection,
                     visibility,
                     &progress,
@@ -19490,7 +19510,7 @@ fn load_resources(
             &root,
             &resources,
             &assets,
-            &behaviour_json,
+            behaviour_json.as_deref(),
             &gameplay_projection,
             visibility,
             progress,
@@ -19538,7 +19558,7 @@ fn load_rest_gameplay(
     root: &std::path::Path,
     registry: &'static horizon_world::registry::BlockRegistry,
     facts: &BlockFacts,
-    behaviour_json: &serde_json::Value,
+    behaviour_json: Option<&serde_json::Value>,
     gameplay_projection: &[horizon_client::blocks::GameplayProjection],
     parallel: bool,
     draws: bool,
@@ -19561,8 +19581,12 @@ fn load_rest_gameplay(
         let recipes = recipes?;
         Ok((items, recipes, stations))
     };
-    let load_behaviours =
-        || horizon_client::telemetry::boot_timed("behaviours", || Behaviours::load_with_gameplay(registry, root, behaviour_json, gameplay_projection));
+    let load_behaviours = || horizon_client::telemetry::boot_timed("behaviours", || {
+        match behaviour_json {
+            Some(report) => Behaviours::load_with_gameplay(registry, root, report, gameplay_projection),
+            None => Behaviours::load(registry, root),
+        }
+    });
     let load_mobs = || -> Result<_> {
         let mob_types: HashMap<_, _> = horizon_client::telemetry::boot_timed("mob types", || {
             if draws { MobTypes::load(root) } else { MobTypes::for_server(root) }
@@ -19589,6 +19613,13 @@ fn load_rest_gameplay(
                 document.and_then(|d| d.model("minecraft:spin_attack#main")),
             )
         });
+        if !draws {
+            // Use the document just read above while item tables are still
+            // loading. The main game and all region games share the result.
+            horizon_client::telemetry::boot_timed("server models", || {
+                with_lean_game(|| GameCpuResources::load(root))
+            })?;
+        }
         Ok((transformers, models))
     };
     fn text<T, E: std::fmt::Display>(result: std::result::Result<T, E>) -> std::result::Result<T, String> {
@@ -19627,7 +19658,7 @@ fn load_world_rest(
     root: &std::path::Path,
     resources: &Resources,
     assets: &Assets,
-    behaviour_json: &serde_json::Value,
+    behaviour_json: Option<&serde_json::Value>,
     gameplay_projection: &[horizon_client::blocks::GameplayProjection],
     visibility: horizon_world::block_render::FaceVisibility,
     progress: &Progress,

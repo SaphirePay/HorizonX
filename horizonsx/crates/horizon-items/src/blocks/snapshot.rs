@@ -76,13 +76,17 @@ struct Projection {
     fall: u32,
 }
 
+pub(super) fn present() -> bool {
+    DIR.get().is_some_and(|dir| dir.join(FILE_NAME).is_file())
+}
+
 /// The facts from the snapshot, when there is a current one for `root` and `registry`.
 pub(super) fn read(root: &Path, registry: &BlockRegistry) -> Option<(BlockFacts, Vec<GameplayProjection>)> {
     let path = DIR.get()?.join(FILE_NAME);
-    let key = key(root, registry)?;
     if std::fs::metadata(&path).ok()?.len() > MAX_FILE_BYTES {
         return None;
     }
+    let key = key(root, registry)?;
     let bytes = std::fs::read(&path).ok()?;
     let body = bytes.strip_prefix(MAGIC.as_slice())?;
     let (version, body) = body.split_first_chunk::<4>()?;

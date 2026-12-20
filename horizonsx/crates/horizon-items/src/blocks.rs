@@ -241,6 +241,19 @@ impl BlockFacts {
         Self::load_with_behaviours(root, registry, &behaviours)
     }
 
+    /// A hint for overlapping startup reads. Only a successful restore
+    /// establishes that the snapshot matches the executable and resources.
+    pub fn snapshot_present() -> bool {
+        snapshot::present()
+    }
+
+    pub fn restore_projection(
+        root: &Path,
+        registry: &BlockRegistry,
+    ) -> Option<(Self, Vec<GameplayProjection>)> {
+        snapshot::read(root, registry)
+    }
+
     /// Decode state facts once, retaining only the small owned fields needed later.
     pub fn load_with_projection(
         root: &Path,
