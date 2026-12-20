@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Measure a dedicated server, first empty, with one player and after logout.
+"""Measure startup, then a dedicated server empty, with players and after logout.
 
-Pass a --bots horizon-bots binary matching the server protocol and an existing
+Use --startup-only to time a fresh world and a restart, or --counts 1 2 5 10
+for a growing group. Add --spacing 1024 to load separate areas. For player tests
+pass a --bots binary matching the server protocol. Supply an existing
 accepted --eula. Each server has its own temporary directory and loopback port.
 Python 3.11+ and psutil 6+ are required. Memory is for the server process only.
 All sizes are MiB. RSS includes shared pages. Windows private commit also
@@ -81,6 +83,7 @@ def prepare(args, kind, exe, root, port):
     env = fresh_env(root)
     env.pop("HORIZON_COOL_CHUNKS", None)
     shutil.copyfile(args.eula, root / "eula.txt")
+    capacity = max(20, args.counts[-1])
     if kind == "pumpkin":
         env.update(NO_COLOR="1", RAYON_NUM_THREADS=str(args.workers))
         (root / "pumpkin.toml").write_text(f'''seed = "{args.seed}"
@@ -94,6 +97,7 @@ enabled = false
 enabled = false
 [networking.java]
 address = "127.0.0.1:{port}"
+max_players = {capacity}
 online_mode = false
 encryption = false
 view_distance = {args.view}
@@ -119,6 +123,7 @@ enabled = false
         f"view-distance={args.view}", "simulation-distance=10", "spawn-protection=0",
         "pause-when-empty-seconds=60", "sync-chunk-writes=false", "level-type=minecraft:normal",
     ]
+    properties.append(f"max-players={capacity}")
     (root / "server.properties").write_text("\n".join(properties) + "\n", encoding="utf8")
     if kind == "calcite":
         if args.calcite_cache:
@@ -137,24 +142,56 @@ def trial(args, kind, exe, root):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     command, env = prepare(args, kind, exe, root, port)
-    server, lines = start(command, root, env)
     expected = {10: 473, 32: 3725}[args.view]
     samples = []
-    ready = re.compile(r"Done \(|Server is now running|Started server|Server started")
-    online = re.compile(r"players online")
-    plugin_count = None
+    clients = []
 
-    def startup(line, check=ready):
-        nonlocal plugin_count
-        if match := re.search(r"(\d+) plugins? enabled", line):
-            plugin_count = int(match[1])
-        return check.search(line)
+    def boot():
+        ready = re.compile(r"Done \(|Server is now running|Started server|Server started")
+        online = re.compile(r"players online")
+        count = None
+        plugin_layer = False
 
-    def observe(phase, duration, bot=None):
+        def check(line, marker=ready):
+            nonlocal count, plugin_layer
+            if "[PaperEngine]" in line:
+                plugin_layer = True
+            if match := re.search(r"(\d+) plugins? enabled", line):
+                count = int(match[1])
+            return marker.search(line)
+
+        started = time.monotonic()
+        server, lines = start(command, root, env)
+        try:
+            process = psutil.Process(server.pid)
+            until(lines, check)
+            seconds = time.monotonic() - started
+            peak = getattr(process.memory_info(), "peak_wset", None)
+            if kind == "pumpkin":
+                listeners = [c.laddr for c in process.net_connections("inet") if c.status == psutil.CONN_LISTEN]
+                if not listeners or any(c.ip != "127.0.0.1" for c in listeners):
+                    raise RuntimeError("Pumpkin did not honor the local-only address")
+            else:
+                server.stdin.write("list\n")
+                server.stdin.flush()
+                until(lines, lambda line: check(line, online), 15)
+                if kind == "horizon" and plugin_layer and count is None:
+                    until(lines, lambda line: check(line, re.compile(r"\d+ plugins? enabled")), 15)
+            if count:
+                raise RuntimeError(f"Expected no plugins, got {count}")
+            return server, lines, process, dict(
+                ready_seconds=seconds, checked_seconds=time.monotonic() - started,
+                boot_peak=peak / 2**20 if peak is not None else None, plugins_reported=count,
+            )
+        except BaseException:
+            stop(server, server=True)
+            raise
+
+    def observe(phase, duration):
         start_at = time.monotonic()
         while True:
-            if bot and bot.poll() is not None:
-                raise RuntimeError("Player left before the sample finished")
+            if any(bot.poll() is not None for bot, *_ in clients):
+                raise RuntimeError("A player left before the sample finished")
             elapsed = time.monotonic() - start_at
             mem = process.memory_full_info()
             samples.append(dict(phase=phase, seconds=elapsed, rss=mem.rss,
@@ -164,47 +201,82 @@ def trial(args, kind, exe, root):
                 return
             time.sleep(min(0.5, duration - elapsed))
 
-    def loaded(line):
-        if not line.startswith("{"):
-            return False
-        status = json.loads(line)
-        if status.get("failed"):
-            raise RuntimeError(f"Player could not join {exe}")
-        return status.get("online") == 1 and status.get("unique", 0) == expected
+    def loaded(n, target):
+        def test(line):
+            if not line.startswith("{"):
+                return False
+            status = json.loads(line)
+            if status.get("failed"):
+                raise RuntimeError(f"Player could not join {exe}")
+            return status.get("online") == n and status.get("unique", 0) == target
+        return test
 
+    def add_players(previous, total):
+        n = total - previous
+        prefix = f"Hx{previous}p"
+        time_limit = len(args.counts) * (args.active + 260)
+        bot, statuses = start(
+            [str(args.bots), "--server", f"127.0.0.1:{port}", "--bots", str(n),
+             "--behaviour", "stand", "--seconds", str(time_limit), "--name", prefix,
+             "--join-every", "0.2", "--view-distance", str(args.view),
+             "--report", f"{prefix}.json"], root, env,
+        )
+        target = n * expected
+        clients.append((bot, statuses, loaded(n, target)))
+        until(statuses, clients[-1][2])
+        if args.spacing and previous:
+            server.stdin.write("gamemode creative @a\n")
+            for j in range(n):
+                x = (previous + j) * args.spacing
+                server.stdin.write(f"teleport {prefix}{j} {x}.5 150.0 0.5\n")
+            server.stdin.flush()
+            # This group saw spawn first, then its disjoint destinations.
+            clients[-1] = bot, statuses, loaded(n, target * 2)
+            until(statuses, clients[-1][2])
+
+    with exe.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    meta = dict(engine=kind, executable=exe.name, sha256=digest, view=args.view,
+                workers=args.workers, seed=args.seed, units="MiB")
+    if args.startup_only:
+        for phase in ("fresh", "restart"):
+            server, _, _, meta[phase] = boot()
+            try:
+                time.sleep(1.6)
+            finally:
+                stop(server, server=True)
+            if server.returncode:
+                raise RuntimeError(f"Startup trial exited with code {server.returncode}")
+        return meta
+
+    server, lines, process, startup = boot()
     try:
-        process = psutil.Process(server.pid)
-        until(lines, startup)
-        if kind == "pumpkin":
-            listeners = [c.laddr for c in process.net_connections("inet") if c.status == psutil.CONN_LISTEN]
-            if not listeners or any(c.ip != "127.0.0.1" for c in listeners):
-                raise RuntimeError("Pumpkin did not honor the local-only address")
         server.stdin.write("gamerule minecraft:respawn_radius 0\nsetworldspawn 0 93 0\nlist\n")
         server.stdin.flush()
         if kind != "pumpkin":
-            until(lines, lambda line: startup(line, online), 15)
-        if plugin_count:
-            raise RuntimeError(f"Expected no plugins, got {plugin_count}")
-        boot_peak = getattr(process.memory_info(), "peak_wset", None)
+            until(lines, lambda line: "players online" in line, 15)
         observe("empty", args.empty)
-        bot, statuses = start(
-            [str(args.bots), "--server", f"127.0.0.1:{port}", "--bots", "1",
-             "--behaviour", "stand", "--seconds", str(args.active + 150),
-             "--view-distance", str(args.view), "--report", "bot.json"], root, env,
-        )
         try:
-            until(statuses, loaded)
-            observe("active", args.active, bot)
-            # Reject a kick or a view change during the sample. Wait for a
-            # fresh status after draining reports from the measurement.
-            while not statuses.empty():
-                line = statuses.get_nowait()
-                if line is None or (line.startswith("{") and not loaded(line)):
-                    raise RuntimeError("Player dropped or the view changed during the sample")
-            until(statuses, loaded, 5)
+            previous = 0
+            for total in args.counts:
+                add_players(previous, total)
+                observe(total, args.active)
+                for _, statuses, valid in clients:
+                    while not statuses.empty():
+                        line = statuses.get_nowait()
+                        if line is None or (line.startswith("{") and not valid(line)):
+                            raise RuntimeError("Player dropped or the view changed during the sample")
+                    until(statuses, valid, 5)
+                previous = total
         finally:
-            stop(bot)
+            for bot, _, _ in clients:
+                stop(bot)
+            clients.clear()
         until(lines, re.compile(r"left the game|left the server|lost connection|disconnected|player left", re.I).search, 30)
+        if kind == "horizon":
+            server.stdin.write("list\n")
+            server.stdin.flush()
+            until(lines, lambda line: "There are 0 of a max" in line, 15)
         observe("idle", args.idle)
     finally:
         stop(server, server=True)
@@ -218,22 +290,18 @@ def trial(args, kind, exe, root):
     def result(phase, end):
         start, stop = {
             "empty": (end - 4, end),
-            "active": (end - 5, end),
             "idle": (end - 2, end + 1),
-        }[phase]
+        }.get(phase, (end - 5, end))
         rows = [r for r in samples if r["phase"] == phase and start <= r["seconds"] <= stop]
         if not rows:
             raise RuntimeError(f"No memory samples in {phase} at {end}s")
         return {k: round(statistics.median(r[k] for r in rows) / 2**20, 2)
                 for k in ("rss", "private_ram", "private_commit") if rows[0][k] is not None}
 
-    with exe.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    return dict(engine=kind, executable=exe.name, sha256=digest, view=args.view,
-                chunks=expected, workers=args.workers, seed=args.seed, units="MiB",
-                empty_seconds=args.empty, active_seconds=args.active, plugins_reported=plugin_count,
-                boot_peak=boot_peak / 2**20 if boot_peak is not None else None,
-                empty=result("empty", args.empty), active=result("active", args.active),
+    groups = {n: result(n, args.active) for n in args.counts}
+    return dict(**meta, **startup, chunks_per_player=expected, spacing=args.spacing,
+                empty_seconds=args.empty, active_seconds=args.active, by_players=groups,
+                empty=result("empty", args.empty), active=groups[args.counts[-1]],
                 after_logout={t: result("idle", t) for t in sorted({15, 35, 90, args.idle}) if t <= args.idle})
 
 
@@ -242,7 +310,7 @@ def main():
     for engine in ("horizon", "calcite", "pumpkin"):
         parser.add_argument("--" + engine, type=Path, action="append", default=[])
     for key in ("eula", "bots", "resources"):
-        parser.add_argument("--" + key, type=Path, required=key != "resources")
+        parser.add_argument("--" + key, type=Path, required=key == "eula")
     parser.add_argument("--calcite-cache", type=Path, help="Optional prepared cache matching the Calcite version")
     parser.add_argument("--view", type=int, choices=(10, 32), default=10)
     parser.add_argument("--seed", type=int, default=114862964781274189)
@@ -251,12 +319,22 @@ def main():
     parser.add_argument("--active", type=int, default=40)
     parser.add_argument("--idle", type=int, default=95)
     parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--counts", nargs="+", type=int, default=[1], help="Increasing player counts starting at 1")
+    parser.add_argument("--spacing", type=int, default=0, help="Spacing in blocks between disjoint views")
+    parser.add_argument("--startup-only", action="store_true", help="Measure a fresh start and a saved-world restart")
     args = parser.parse_args()
+    if args.counts[0] != 1 or args.counts != sorted(set(args.counts)):
+        parser.error("--counts must start at one and increase")
+    if args.spacing and args.spacing < (2 * args.view + 5) * 16:
+        parser.error("Choose spacing large enough for non-overlapping views")
+    if not args.startup_only and not args.bots:
+        parser.error("Player tests require --bots")
     if args.horizon and not args.resources:
         parser.error("--horizon needs prepared --resources")
     if min(args.empty, args.active, args.idle) < 5 or min(args.workers, args.repeats) < 1:
         parser.error("Use positive counts and at least five seconds per phase")
-    args.bots = args.bots.resolve(strict=True)
+    if args.bots:
+        args.bots = args.bots.resolve(strict=True)
     if args.resources:
         args.resources = args.resources.resolve(strict=True)
     builds = [(key, exe.resolve(strict=True)) for key in ("horizon", "calcite", "pumpkin")
