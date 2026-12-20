@@ -991,7 +991,6 @@ fn filter_blocks(
     .next_int_bound(template.palettes().len() as i32)
     .unwrap_or(0) as usize;
     template.palettes()[palette]
-        .blocks()
         .iter()
         .filter(|b| {
             let name = resources
@@ -1015,7 +1014,7 @@ fn filter_blocks(
                 .then(|| BlockInfo {
                     pos,
                     state: resources.transforms.rotate(b.state, settings.rotation),
-                    nbt: b.nbt.clone(),
+                    nbt: b.nbt.cloned(),
                 })
         })
         .collect()

@@ -1387,7 +1387,7 @@ fn process_infos<W: PlacementContext>(
         .any(|p| p.evaluates_entire_piece());
     let mut original = Vec::new();
     let mut processed = Vec::new();
-    for info in template.palettes()[palette].blocks() {
+    for info in template.palettes()[palette].iter() {
         let relative = StructureTemplate::transform(
             info.pos,
             settings.mirror,
@@ -1401,7 +1401,7 @@ fn process_infos<W: PlacementContext>(
         let mut current = Some(BlockInfo {
             pos,
             state: info.state,
-            nbt: info.nbt.clone(),
+            nbt: info.nbt.cloned(),
         });
         let processors = settings.processors.clone();
         for processor in processors {
@@ -1412,7 +1412,7 @@ fn process_infos<W: PlacementContext>(
         }
         if let Some(value) = current {
             processed.push(value);
-            original.push(info.clone());
+            original.push(info.pos);
         }
     }
     let processors = settings.processors.clone();
@@ -1453,7 +1453,7 @@ fn process_infos<W: PlacementContext>(
                 resources,
                 position,
                 reference,
-                original[index].pos,
+                original[index],
                 before.clone(),
                 settings,
             )?;
@@ -1495,7 +1495,7 @@ pub fn place_in_world<W: FeatureWorld + PlacementContext>(
         .unwrap_or(0) as usize,
     };
     let has_entities = !settings.ignore_entities && !template.entities.is_empty();
-    if (template.palettes()[palette].blocks().is_empty() && !has_entities)
+    if (template.palettes()[palette].is_empty() && !has_entities)
         || template.size.iter().any(|s| *s < 1)
     {
         return Ok(false);
