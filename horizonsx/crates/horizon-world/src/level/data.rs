@@ -685,7 +685,7 @@ fn build_with_behaviour_json(
 ) -> io::Result<Behaviours> {
     // World generation can get here before the client has built its
     // behaviour cache. Avoid a full JSON tree for every state's geometry.
-    let bytes = fs::read(root.join("gameplay-facts.json"))?;
+    let bytes = gameplay::read(root)?;
     let states = gameplay::decode(&bytes)
         .map_err(|e| invalid(e.to_string()))?
         .ok_or_else(|| fail("missing gameplay states"))?;

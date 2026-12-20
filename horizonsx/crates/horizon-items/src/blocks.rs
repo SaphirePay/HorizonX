@@ -10,7 +10,7 @@ use horizon_world::{
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    fs::{self, File},
+    fs::File,
     io::BufReader,
     path::Path,
     sync::Arc,
@@ -297,7 +297,7 @@ impl BlockFacts {
         behaviours: &Value,
         callback: impl FnOnce(&[gameplay::Entry<'_>]) -> Result<T>,
     ) -> Result<(Self, T)> {
-        let bytes = fs::read(root.join("gameplay-facts.json"))?;
+        let bytes = gameplay::read(root)?;
         let entries = gameplay::decode(&bytes)?.ok_or("missing gameplay state facts")?;
         if entries.len() != registry.len() {
             return Err("gameplay facts do not match the block registry".into());

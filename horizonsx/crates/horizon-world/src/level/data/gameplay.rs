@@ -7,7 +7,74 @@ use serde::{
     de::{MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Value, value::RawValue};
-use std::{fmt, marker::PhantomData};
+use std::{
+    fmt, fs, io,
+    marker::PhantomData,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
+    time::SystemTime,
+};
+
+struct Source {
+    path: PathBuf,
+    modified: SystemTime,
+    len: u64,
+    bytes: Weak<Vec<u8>>,
+}
+
+/// Block facts and world generation can read the same large export
+/// concurrently at startup. Share the input only during overlapping loads.
+/// The final reader releases its bytes even if no other world ever opens.
+pub fn read(root: &Path) -> io::Result<Arc<Vec<u8>>> {
+    static LOADING: Mutex<Option<Source>> = Mutex::new(None);
+    read_from(root, &LOADING)
+}
+
+fn read_from(root: &Path, active: &Mutex<Option<Source>>) -> io::Result<Arc<Vec<u8>>> {
+    let path = std::path::absolute(root.join("gameplay-facts.json"))?;
+    let metadata = fs::metadata(&path)?;
+    let Ok(modified) = metadata.modified() else {
+        return fs::read(path).map(Arc::new);
+    };
+    let len = metadata.len();
+    let mut loading = active.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(source) = &*loading
+        && source.path == path
+        && source.modified == modified
+        && source.len == len
+        && let Some(bytes) = source.bytes.upgrade()
+    {
+        return Ok(bytes);
+    }
+    let bytes = Arc::new(fs::read(&path)?);
+    *loading = Some(Source {
+        path,
+        modified,
+        len,
+        bytes: Arc::downgrade(&bytes),
+    });
+    Ok(bytes)
+}
+
+#[test]
+fn overlapping_readers_release_the_export_and_observe_replacements() {
+    let root = std::env::temp_dir().join(format!("horizon-facts-overlap-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("gameplay-facts.json");
+    fs::write(&path, b"{}").unwrap();
+    let cache = Mutex::new(None);
+    let first = read_from(&root, &cache).unwrap();
+    let reader = read_from(&root, &cache).unwrap();
+    assert!(Arc::ptr_eq(&first, &reader));
+    let old = Arc::downgrade(&first);
+    fs::write(&path, br#"{"states":[]}"#).unwrap();
+    assert_eq!(read_from(&root, &cache).unwrap().as_slice(), br#"{"states":[]}"#);
+    assert_eq!(first.as_slice(), b"{}");
+    drop((reader, first));
+    assert!(old.upgrade().is_none());
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(root).unwrap();
+}
 
 /// Decode the scalar fields used by both level behaviours and client block facts.
 /// Shapes stay borrowed from the input. The separate non-allocating pass checks
