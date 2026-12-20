@@ -132,6 +132,10 @@ It speaks the vanilla protocol, so normal Minecraft clients join it as they join
 
 HorizonsX is tuned for player count.
 
+[See the latest server benchmarks](horizonsx/docs/performance/server-memory.md) for chunk rendering, world saves,
+startup and RAM per player. On the test PC, the updated source used 69.8% less physical RAM with one player
+and took 37% less time to create a new world. The [bundled programs](programs/README.md) track tagged releases.
+
 ### One clock, every core
 
 Normal Minecraft (and Paper) runs on one clock: a single thread does the whole tick, 20 times a second, every mob,
