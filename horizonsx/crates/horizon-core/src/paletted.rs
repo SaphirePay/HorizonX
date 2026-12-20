@@ -131,7 +131,14 @@ thread_local! {
     /// `palette_ids`' table: 1 + the id of each value seen, 0 for the others.
     /// Only the entries of the palette being built are set, and they are
     /// cleared again before it returns.
-    static DENSE_IDS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    // The key is a state ID, but a slot holds only a section-local
+    // index plus one (at most 4096 for blocks and 64 for biomes).
+    static DENSE_IDS: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Release this worker's temporary lookup between generation bursts.
+pub fn release_palette_scratch() {
+    DENSE_IDS.with_borrow_mut(|table| *table = Vec::new());
 }
 /// The distinct `values` in first-occurrence order and each value's index in
 /// them. A run of one value (most of a section) is matched once, a scan finds
@@ -161,7 +168,7 @@ fn palette_ids(values: &[u32]) -> (Vec<u32>, Vec<u32>) {
     if rest.is_empty() {
         return (palette, ids);
     }
-    if palette.iter().chain(rest).all(|&v| v < DENSE_VALUES) {
+    if values.len() <= u16::MAX as usize && palette.iter().chain(rest).all(|&v| v < DENSE_VALUES) {
         DENSE_IDS.with(|table| {
             let mut table = table.borrow_mut();
             for (id, &v) in palette.iter().enumerate() {
@@ -169,7 +176,7 @@ fn palette_ids(values: &[u32]) -> (Vec<u32>, Vec<u32>) {
                 if table.len() <= v {
                     table.resize(v + 1, 0);
                 }
-                table[v] = id as u32 + 1;
+                table[v] = id as u16 + 1;
             }
             for &value in rest {
                 let v = value as usize;
@@ -179,10 +186,10 @@ fn palette_ids(values: &[u32]) -> (Vec<u32>, Vec<u32>) {
                 let id = match table[v] {
                     0 => {
                         palette.push(value);
-                        table[v] = palette.len() as u32;
+                        table[v] = palette.len() as u16;
                         palette.len() as u32 - 1
                     }
-                    slot => slot - 1,
+                    slot => u32::from(slot) - 1,
                 };
                 ids.push(id);
             }
@@ -1449,6 +1456,17 @@ mod tests {
             );
         }
         DENSE_IDS.with(|t| assert!(t.borrow().iter().all(|&slot| slot == 0)));
+    }
+
+    #[test]
+    fn dense_ids_rebuild_after_worker_idle() {
+        let mut states: Vec<_> = (0..4096).map(|i| DENSE_VALUES - i - 1).collect();
+        states[4095] = states[2047];
+        let expected = baseline_palette_ids(&states);
+        assert_eq!(palette_ids(&states), expected);
+        release_palette_scratch();
+        DENSE_IDS.with(|t| assert_eq!(t.borrow().capacity(), 0));
+        assert_eq!(palette_ids(&states), expected);
     }
     /// `palette_ids` against the pre-optimization implementation over the
     /// cases above. 25 measured rounds alternate order and report the median

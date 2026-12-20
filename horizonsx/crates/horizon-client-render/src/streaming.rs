@@ -869,6 +869,7 @@ impl Streaming {
                                         if let Some(worker) = &mut worker {
                                             generator.idle(worker);
                                         }
+                                        horizon_core::paletted::release_palette_scratch();
                                         faces = None;
                                         mesh_scratch = MeshScratch::default();
                                         released = true;
