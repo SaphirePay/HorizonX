@@ -19,6 +19,40 @@ pub type BoundBlockTags = (
     Arc<BTreeMap<String, Arc<BTreeSet<BlockStateId>>>>,
     Arc<BTreeMap<String, Arc<BTreeSet<BlockStateId>>>>,
 );
+type StateIds = Arc<BTreeSet<BlockStateId>>;
+type NamedStates = Arc<BTreeMap<String, StateIds>>;
+
+/// A resource pack may define hundreds of tags that generation never
+/// asks for. Validate membership at load time, but expand only queried
+/// tags to the union of all their block states.
+#[derive(Default)]
+struct TagMembers {
+    blocks: Vec<StateIds>,
+    states: std::sync::OnceLock<StateIds>,
+}
+
+impl TagMembers {
+    fn resolve(&self) -> &StateIds {
+        self.states.get_or_init(|| {
+            if let [one] = self.blocks.as_slice() {
+                return one.clone();
+            }
+            Arc::new(self.blocks.iter().flat_map(|b| b.iter().copied()).collect())
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct GenerationTags(Arc<BTreeMap<String, TagMembers>>);
+
+impl GenerationTags {
+    pub(crate) fn get(&self, key: &str) -> Option<&StateIds> {
+        self.0.get(key).map(TagMembers::resolve)
+    }
+}
+
+pub(super) type SharedBlockTags = (NamedStates, GenerationTags);
+
 pub struct FeatureBlockBindings<'r> {
     registry: &'r BlockRegistry,
     pub(crate) simple_blocks: Option<(
@@ -33,7 +67,7 @@ pub struct FeatureBlockBindings<'r> {
     pub(crate) fluids: super::fluid_predicate::FluidPredicateBindings,
     pub(crate) codec: BlockStateJsonCodec<'r>,
     pub(crate) blocks: Arc<BTreeMap<String, Arc<BTreeSet<BlockStateId>>>>,
-    pub(crate) tags: Arc<BTreeMap<String, Arc<BTreeSet<BlockStateId>>>>,
+    pub(crate) tags: GenerationTags,
     pub(crate) air: [BlockStateId; 3],
     tree_blocks: std::sync::OnceLock<Arc<super::tree_blocks::TreeBlocks>>,
     pub(crate) structures: Option<Arc<super::structure::StructureResources>>,
@@ -131,8 +165,8 @@ impl<'r> FeatureBlockBindings<'r> {
         integers: BTreeSet<(String, String)>,
         tags: &BTreeMap<String, Vec<String>>,
     ) -> Result<Self, DecodeError> {
-        let bound = Self::bind_tags(registry, tags)?;
-        Self::with_bound_tags(registry, integers, bound)
+        let bound = Self::bind_members(registry, tags)?;
+        Self::with_shared_tags(registry, integers, bound)
     }
     /// Every block's states and every tag's, by name: what `with_tags` binds,
     /// to share between the bindings made over the same registry and tags.
@@ -140,6 +174,19 @@ impl<'r> FeatureBlockBindings<'r> {
         registry: &BlockRegistry,
         tags: &BTreeMap<String, Vec<String>>,
     ) -> Result<BoundBlockTags, DecodeError> {
+        let (blocks, tags) = Self::bind_members(registry, tags)?;
+        let states = tags
+            .0
+            .iter()
+            .map(|(k, v)| (k.clone(), v.resolve().clone()))
+            .collect();
+        Ok((blocks, Arc::new(states)))
+    }
+
+    pub(super) fn bind_members(
+        registry: &BlockRegistry,
+        tags: &BTreeMap<String, Vec<String>>,
+    ) -> Result<SharedBlockTags, DecodeError> {
         let mut blocks = BTreeMap::<String, BTreeSet<BlockStateId>>::new();
         for id in 0..registry.len() {
             let id = BlockStateId(id as u32);
@@ -148,32 +195,29 @@ impl<'r> FeatureBlockBindings<'r> {
                 .or_default()
                 .insert(id);
         }
+        let blocks: NamedStates = Arc::new(
+            blocks
+                .into_iter()
+                .map(|(name, ids)| (name, Arc::new(ids)))
+                .collect(),
+        );
         let mut bound_tags = BTreeMap::new();
         for (name, entries) in tags {
-            let mut states = BTreeSet::new();
+            let mut members = TagMembers::default();
             for name in entries {
-                states.extend(
-                    blocks
-                        .get(&identifier(name)?)
-                        .ok_or_else(|| DecodeError::Registry(format!("unknown block {name}")))?,
-                );
+                let states = blocks
+                    .get(&identifier(name)?)
+                    .ok_or_else(|| DecodeError::Registry(format!("unknown block {name}")))?;
+                members.blocks.push(states.clone());
             }
             if bound_tags
-                .insert(super::tags::identifier(name)?, Arc::new(states))
+                .insert(super::tags::identifier(name)?, members)
                 .is_some()
             {
                 return Err(DecodeError::Field("duplicate block tag"));
             }
         }
-        Ok((
-            Arc::new(
-                blocks
-                    .into_iter()
-                    .map(|(name, states)| (name, Arc::new(states)))
-                    .collect(),
-            ),
-            Arc::new(bound_tags),
-        ))
+        Ok((blocks, GenerationTags(Arc::new(bound_tags))))
     }
     /// [`FeatureBlockBindings::with_tags`] over tags already bound by
     /// [`FeatureBlockBindings::bind_tags`].
@@ -181,6 +225,28 @@ impl<'r> FeatureBlockBindings<'r> {
         registry: &'r BlockRegistry,
         integers: BTreeSet<(String, String)>,
         (blocks, tags): BoundBlockTags,
+    ) -> Result<Self, DecodeError> {
+        let bound = tags
+            .iter()
+            .map(|(key, ids)| {
+                let members = TagMembers {
+                    blocks: Vec::new(),
+                    states: ids.clone().into(),
+                };
+                (key.clone(), members)
+            })
+            .collect();
+        Self::with_shared_tags(
+            registry,
+            integers,
+            (blocks, GenerationTags(Arc::new(bound))),
+        )
+    }
+
+    pub(super) fn with_shared_tags(
+        registry: &'r BlockRegistry,
+        integers: BTreeSet<(String, String)>,
+        (blocks, tags): SharedBlockTags,
     ) -> Result<Self, DecodeError> {
         let codec = BlockStateJsonCodec::new(registry, integers)
             .map_err(|e| DecodeError::Registry(e.to_string()))?;
@@ -274,6 +340,30 @@ impl super::block_predicate::PredicateBlockResolver for FeatureBlockBindings<'_>
         Ok(Arc::new(states))
     }
 }
+#[test]
+fn tags_expand_only_on_demand_and_share_the_result() {
+    let ids = |states: &[u32]| -> StateIds {
+        Arc::new(states.iter().copied().map(BlockStateId).collect())
+    };
+    let first = ids(&[0, 1, 3]);
+    let members = TagMembers {
+        blocks: vec![first.clone(), ids(&[2, 3]), first.clone()],
+        ..Default::default()
+    };
+    let tags = GenerationTags(Arc::new(BTreeMap::from([("a".to_owned(), members)])));
+    let other = tags.clone();
+    assert!(tags.0["a"].states.get().is_none());
+    assert!(tags.get("other").is_none());
+    assert_eq!(tags.get("a").unwrap(), &ids(&[0, 1, 2, 3]));
+    assert!(Arc::ptr_eq(tags.get("a").unwrap(), other.get("a").unwrap()));
+    let single = TagMembers {
+        blocks: vec![first.clone()],
+        ..Default::default()
+    };
+    assert!(Arc::ptr_eq(single.resolve(), &first));
+    assert!(TagMembers::default().resolve().is_empty());
+}
+
 #[derive(Clone, Debug)]
 pub struct FillLayerFeature {
     height: i32,

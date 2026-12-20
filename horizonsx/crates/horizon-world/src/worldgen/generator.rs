@@ -191,7 +191,7 @@ pub struct GeneratorData {
     pub(super) block_tags: BTreeMap<String, Vec<String>>,
     /// `block_tags` bound to block states, once for the feature bindings of
     /// decoration, structures and live features (`feature_block_bindings`).
-    bound_block_tags: std::sync::OnceLock<super::block_feature::BoundBlockTags>,
+    bound_block_tags: std::sync::OnceLock<super::block_feature::SharedBlockTags>,
     pub(super) biome_tags: BTreeMap<String, Vec<String>>,
     pub(super) feature_resources: Option<FeatureResources>,
     /// Templates, processor lists and per-state template transforms.
@@ -780,11 +780,11 @@ impl GeneratorData {
         let bound = match self.bound_block_tags.get() {
             Some(bound) => bound.clone(),
             None => {
-                let bound = FeatureBlockBindings::bind_tags(self.registry, &self.block_tags)?;
+                let bound = FeatureBlockBindings::bind_members(self.registry, &self.block_tags)?;
                 self.bound_block_tags.get_or_init(|| bound).clone()
             }
         };
-        FeatureBlockBindings::with_bound_tags(self.registry, self.integers.clone(), bound)
+        FeatureBlockBindings::with_shared_tags(self.registry, self.integers.clone(), bound)
     }
 }
 

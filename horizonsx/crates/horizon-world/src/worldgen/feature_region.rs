@@ -21,14 +21,11 @@ use horizon_core::{
         WorldGenTickContainers,
     },
 };
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    sync::Arc,
-};
+use std::collections::HashMap;
 
 struct RegionBlockQueries {
     fluids: super::fluid_predicate::FluidPredicateBindings,
-    tags: Arc<BTreeMap<String, Arc<BTreeSet<BlockStateId>>>>,
+    tags: super::block_feature::GenerationTags,
 }
 
 #[derive(Debug)]
