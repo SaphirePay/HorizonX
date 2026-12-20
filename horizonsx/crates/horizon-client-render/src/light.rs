@@ -684,6 +684,15 @@ pub fn apply_lighting(chunk: &mut Chunk, lights: Vec<Light>) {
     crate::chunk::share_uniform(&mut chunk.sections);
 }
 
+/// A whole-section comparison must not decompress a distant section on
+/// every cell. Leave other representations borrowed for the usual hot case.
+fn indexed_light(light: &Light) -> std::borrow::Cow<'_, Light> {
+    match light {
+        Light::Deflated(_) => std::borrow::Cow::Owned(Light::Full(light.expanded())),
+        _ => std::borrow::Cow::Borrowed(light),
+    }
+}
+
 /// `apply_lighting` for a chunk lit before: writes only the sections whose
 /// light changed and adds the cells that changed to `changed`.
 pub fn apply_relighting(chunk: &mut Chunk, lights: Vec<Light>, changed: &mut LightChanges) {
@@ -696,8 +705,10 @@ pub fn apply_relighting(chunk: &mut Chunk, lights: Vec<Light>, changed: &mut Lig
             continue;
         }
         let mut classes = 0;
+        let previous = indexed_light(old);
+        let incoming = indexed_light(&light);
         for i in 0..4096 {
-            if old.get(i) != light.get(i) {
+            if previous.get(i) != incoming.get(i) {
                 let (x, y, z) = (i as i32 & 15, (i >> 8) as i32, (i >> 4) as i32 & 15);
                 classes |= 1 << LightChanges::class(x, y, z);
             }
@@ -768,15 +779,17 @@ pub fn update_light_layers<L: AsRef<[u8]>>(
         if sky.is_none() && block.is_none() {
             continue;
         }
-        let old = &chunk.sections[si].light;
+        let old = indexed_light(&chunk.sections[si].light);
         let mut data = Box::new([0u8; 4096]);
+        let mut different = false;
         for (i, packed) in data.iter_mut().enumerate() {
             let was = old.get(i);
             let s = sky.map_or(was >> 4, |a| nibble(a.as_ref(), i));
             let b = block.as_ref().map_or(was & 15, |a| nibble(a.as_ref(), i));
             *packed = s << 4 | b;
+            different |= was != *packed;
         }
-        if (0..4096).all(|i| old.get(i) == data[i]) {
+        if !different {
             continue;
         }
         let section = Arc::make_mut(&mut chunk.sections[si]);
@@ -1826,6 +1839,31 @@ mod tests {
                 assert_eq!(section.light(i), light.get(i));
             }
         }
+    }
+
+    #[test]
+    fn compressed_updates_preserve_snapshots_and_unchanged_layers() {
+        let mut chunk = Chunk::empty(2, 3);
+        let mut values = Box::new([0xf0; 4096]);
+        values[47] = 0x23;
+        let old = Light::packed(values.clone()).deflated().unwrap();
+        Arc::make_mut(&mut chunk.sections[0]).light = old.clone();
+        let snapshot = chunk.sections[0].clone();
+        let mut changes = LightChanges::default();
+        apply_relighting(&mut chunk, vec![old], &mut changes);
+        assert!(changes.sections().next().is_none());
+        assert!(Arc::ptr_eq(&snapshot, &chunk.sections[0]));
+        values[0] = 0x51;
+        let next = Light::packed(values.clone()).deflated().unwrap();
+        apply_relighting(&mut chunk, vec![next], &mut changes);
+        assert!(changes.sections().any(|p| p == (2, 0, 3)));
+        assert_eq!(snapshot.light(0), 0xf0);
+        let layers = [(None, Some(vec![0x77u8; 2048]))];
+        assert_eq!(update_light_layers(&mut chunk, &layers, true), vec![0]);
+        for (i, &before) in values.iter().enumerate() {
+            assert_eq!(chunk.sections[0].light(i), before & 0xf0 | 7);
+        }
+        assert!(update_light_layers(&mut chunk, &layers, true).is_empty());
     }
 
     #[test]
