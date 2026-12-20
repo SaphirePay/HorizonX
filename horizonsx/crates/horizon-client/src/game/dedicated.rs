@@ -1018,6 +1018,7 @@ impl Game<'_> {
                 .get(ADMIN_FEEDBACK_PROPERTY)
                 .is_none_or(|v| v.trim() != "false");
         }
+        super::chat::release_registry_inputs();
         log(
             "INFO",
             &format!(

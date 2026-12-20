@@ -269,6 +269,18 @@ fn command_export(dir: &Path) -> Option<Arc<serde_json::Value>> {
     export
 }
 
+/// The dedicated server has finished building its command registries and
+/// owns the resulting tables. It need not keep the input documents for
+/// another world selection. A later world can repopulate these caches.
+pub(super) fn release_registry_inputs() {
+    let exports = std::mem::take(&mut *COMMAND_EXPORTS.lock().unwrap_or_else(|e| e.into_inner()));
+    let properties =
+        std::mem::take(&mut *BLOCK_PROPERTIES.lock().unwrap_or_else(|e| e.into_inner()));
+    let ids = std::mem::take(&mut *RESOURCE_IDS.lock().unwrap_or_else(|e| e.into_inner()));
+    // Active readers own their own Arcs. Drop the cache copies outside the locks.
+    drop((exports, properties, ids));
+}
+
 /// The `minecraft:` ids of the `extension` files under `root`, sorted.
 fn ids_under(root: &Path, extension: &str) -> Vec<String> {
     ids_in(root, extension, "minecraft")
