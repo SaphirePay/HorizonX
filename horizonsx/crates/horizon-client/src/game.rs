@@ -19141,10 +19141,14 @@ fn load_core(
                     assets.reload(root)
                 })
                 .map_err(|e| e.to_string())?;
-                let item_renderer = horizon_client::telemetry::boot_timed("item renderer", || horizon_client::item_render::ItemRenderer::load_with_library(
-                    root,
-                    render.model_library.clone(),
-                ))
+                let item_renderer = horizon_client::telemetry::boot_timed("item renderer", || {
+                    use horizon_client::item_render::ItemRenderer;
+                    if headless {
+                        ItemRenderer::for_server(root, render.model_library.clone())
+                    } else {
+                        ItemRenderer::load_with_library(root, render.model_library.clone())
+                    }
+                })
                 .map_err(|e| e.to_string());
                 Ok((render, item_renderer))
             });

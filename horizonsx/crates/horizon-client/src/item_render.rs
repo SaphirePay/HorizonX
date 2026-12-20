@@ -577,6 +577,34 @@ impl ItemRenderer {
         let grass = crate::hud::decode(&root.join("assets/minecraft/textures/colormap/grass.png"))
             .map(|(_, _, rgba)| argb_pixels(&rgba).into_iter().map(|p| p as i32).collect())
             .unwrap_or_default();
+        Ok(Self::assemble(root, library, models, permutations, parts, grass))
+    }
+
+    /// A dedicated server never draws an item. Keep registry IDs available,
+    /// but leave visual models, sprites and their copy of item components
+    /// to clients. Gameplay defaults still come from `Items::load`.
+    pub fn for_server(
+        root: &Path,
+        library: std::result::Result<Arc<ModelLibrary>, String>,
+    ) -> crate::Result<Self> {
+        Ok(Self::assemble(
+            root,
+            library?,
+            ItemModels::default(),
+            Vec::new(),
+            HashMap::new(),
+            Vec::new(),
+        ))
+    }
+
+    fn assemble(
+        root: &Path,
+        library: Arc<ModelLibrary>,
+        models: ItemModels,
+        permutations: Vec<PalettedPermutations>,
+        parts: HashMap<String, ModelPart>,
+        grass: Vec<i32>,
+    ) -> Self {
         let item_ids = horizon_protocol::registry::Builtin::find(root)
             .and_then(|p| horizon_protocol::registry::Builtin::load(&p).ok())
             .and_then(|b| {
@@ -589,7 +617,7 @@ impl ItemRenderer {
                 Some(out)
             })
             .unwrap_or_default();
-        Ok(Self {
+        Self {
             item_ids,
             models,
             library,
@@ -604,7 +632,7 @@ impl ItemRenderer {
             gui_drawn: Mutex::default(),
             parts,
             grass,
-        })
+        }
     }
     /// `ModelBakery` item baking, cached per model.
     pub fn bake(&self, model: &str) -> Arc<BakedItemModel> {
@@ -924,6 +952,25 @@ pub fn cluster_poses(state: &ItemRenderState, pose: Mat4, amount: u32, seed: i64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dedicated_renderer_keeps_ids_without_loading_client_assets() {
+        let dir = std::env::temp_dir().join(format!("horizon-item-ids-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("registries.json"),
+            r#"{"minecraft:item":{"entries":{"minecraft:air":{"protocol_id":0},"test:tool":{"protocol_id":1}}}}"#,
+        )
+        .unwrap();
+        let library = ModelLibrary::new(BTreeMap::new()).unwrap();
+        let server = ItemRenderer::for_server(&dir, Ok(Arc::new(library))).unwrap();
+        assert_eq!(server.item_id("test:tool"), 1);
+        assert!(server.models.prototypes.is_empty());
+        assert!(server.models.definitions.is_empty());
+        assert!(server.parts.is_empty());
+        std::fs::remove_file(dir.join("registries.json")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     /// One frame's glint is read once and shared: every item drawn from the
     /// same `GlintFrame` scrolls by the same phase, and without the atlas
