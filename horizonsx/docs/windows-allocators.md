@@ -1,20 +1,20 @@
 # Windows allocator experiments
 
-The normal client already uses mimalloc through `horizon_threads::Allocator`,
-including its startup configuration and memory-release behavior. It does not
-request Windows Segment Heap. An off-by-default Cargo feature allows a separate
-experiment with the Win32 heap used by native libraries:
+A plain Cargo build of `horizon-client` uses mimalloc through
+`horizon_threads::Allocator`. On Windows the HorizonX build scripts
+`tools/v2/build.py` and `tools/v2/paper_build.py` enable
+`windows-segment-heap` by default. The client and dedicated server share
+the same executable and allocator selection in `crates/horizon-client/src/main.rs`.
 
 | Feature | Effect on Windows |
 | --- | --- |
-| `windows-segment-heap` | Embeds a manifest requesting Segment Heap for Win32 heap APIs in this package's executables. |
-| `windows-mimalloc` | Compatibility no-op for earlier experiment commands; the client already uses mimalloc without this feature. |
+| `windows-segment-heap` | Selects Rust's system allocator and embeds a manifest requesting Segment Heap for the Win32 heap APIs. |
+| `windows-mimalloc` | Compatibility flag with no effect on allocator choice. |
 
-Neither feature changes non-Windows builds relative to the current main branch.
-Segment Heap is a build option, not a mod or runtime setting; changing it requires
-rebuilding and restarting the client. It does not replace or reconfigure the Rust
-allocator. Native libraries can still use Windows heap APIs even though Rust uses
-mimalloc. No frame-rate improvement is guaranteed.
+Changing the allocator requires rebuilding and restarting the process.
+Pass `--mimalloc` to `tools/v2/build.py` to omit the default Windows feature.
+The `heap-profile` diagnostic build uses its own sampling allocator. Measure
+normal builds separately. The two Windows flags have no effect on other platforms.
 
 ```sh
 # Current mimalloc baseline, then add Segment Heap. Keep the same profile.
@@ -63,7 +63,6 @@ maximum, memory use and average FPS. Record game FPS limits, the display refresh
 rate and driver-level VSync: a driver override can cap FPS even when game VSync
 is disabled.
 
-Compare the current mimalloc baseline with that same build plus Segment Heap.
-The compatibility feature cannot measure system allocation versus mimalloc.
-Results from older system-allocator builds, or builds that also change meshing
-or LOD retirement, cannot establish the benefit of Segment Heap on current main.
+For an allocator comparison, keep the code and other flags identical. The
+Segment Heap feature changes both the Rust allocator and the Windows manifest.
+Measure the combined effect separately from changes to chunk or rendering code.
