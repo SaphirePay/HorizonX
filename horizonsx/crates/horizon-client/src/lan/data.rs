@@ -214,10 +214,7 @@ impl SyncData {
             features: Vec::new(),
             commands: None,
             recipes: Vec::new(),
-            advancements: super::advancements::ServerAdvancements::load(
-                Path::new(""),
-                &horizon_world::loot::PackOverlay::NONE,
-            ),
+            advancements: Default::default(),
             content_identity: None,
         }
     }
@@ -232,11 +229,12 @@ impl SyncData {
             let advancements = std::thread::Builder::new()
                 .name("Server data: advancements".into())
                 .spawn_scoped(scope, || {
-                    crate::telemetry::boot_timed("sync: advancements", || super::advancements::ServerAdvancements::load(resources, overlay))
+                    crate::telemetry::boot_timed("sync: advancements", || super::advancements::ServerAdvancements::prepare(resources, overlay))
                 })
                 .map_err(|e| e.to_string())?;
             let mut sync = Self::load_rest(resources, overlay)?;
-            sync.advancements = advancements.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            let pending = advancements.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            sync.advancements = pending.bind(&sync);
             Ok(sync)
         })
     }

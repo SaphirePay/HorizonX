@@ -20,11 +20,29 @@ pub struct ServerAdvancements {
     tree: std::sync::Arc<Tree>,
     kids: Vec<Vec<usize>>,
     layout: Vec<Option<(i32, f32)>>,
-    /// Recipe files by id.
-    recipes: BTreeMap<String, Value>,
     displays: RecipeIndex,
-    /// RecipeManager.unpackRecipeInfo's group numbers.
+    /// Complete display bytes, with the final flag byte a mask. Only this
+    /// byte varies between players and between a grant and an initial sync.
+    entries: BTreeMap<String, Box<[u8]>>,
+}
+
+/// Parsing can run beside registry loading. Once the registry is ready,
+/// encode displays against it once and release the recipe JSON trees.
+pub(super) struct PendingAdvancements {
+    table: ServerAdvancements,
+    recipes: BTreeMap<String, Value>,
     groups: HashMap<String, i32>,
+}
+
+impl PendingAdvancements {
+    pub(super) fn bind(mut self, sync: &SyncData) -> ServerAdvancements {
+        for (id, recipe) in self.recipes {
+            if let Some(bytes) = self.table.encode_entry(&id, &recipe, &self.groups, sync) {
+                self.table.entries.insert(id, bytes);
+            }
+        }
+        self.table
+    }
 }
 
 /// What the first tick sends: ClientboundRecipeBookAddPacket's payload (when
@@ -35,7 +53,10 @@ pub struct FirstTick {
 }
 
 impl ServerAdvancements {
-    pub fn load(resources: &Path, overlay: &horizon_world::loot::PackOverlay) -> Self {
+    pub(super) fn prepare(
+        resources: &Path,
+        overlay: &horizon_world::loot::PackOverlay,
+    ) -> PendingAdvancements {
         let tree = crate::telemetry::boot_timed("adv: tree", || Tree::shared(&resources.join("data"), overlay));
         let kids = tree.children();
         let layout = tree.layout();
@@ -49,12 +70,15 @@ impl ServerAdvancements {
                 groups.entry(g.to_owned()).or_insert(next);
             }
         }
-        Self {
-            tree,
-            kids,
-            layout,
+        PendingAdvancements {
+            table: Self {
+                tree,
+                kids,
+                layout,
+                displays: crate::telemetry::boot_timed("adv: recipe index", || RecipeIndex::load(resources, overlay)),
+                entries: BTreeMap::new(),
+            },
             recipes,
-            displays: crate::telemetry::boot_timed("adv: recipe index", || RecipeIndex::load(resources, overlay)),
             groups,
         }
     }
@@ -351,14 +375,26 @@ impl ServerAdvancements {
 
     /// ClientboundRecipeBookAddPacket.Entry for each display of a recipe:
     /// highlighted, and with a notification unless the recipe turns it off.
-    fn book_entries(&self, id: &str, sync: &SyncData, flags: i8) -> Vec<Vec<u8>> {
-        let Some(r) = self.recipes.get(id) else {
+    fn book_entries(&self, id: &str, _sync: &SyncData, flags: i8) -> Vec<Vec<u8>> {
+        let Some(bytes) = self.entries.get(id) else {
             return Vec::new();
         };
+        let mut entry = bytes.to_vec();
+        *entry.last_mut().expect("recipe flags") &= flags as u8;
+        vec![entry]
+    }
+
+    fn encode_entry(
+        &self,
+        id: &str,
+        r: &Value,
+        groups: &HashMap<String, i32>,
+        sync: &SyncData,
+    ) -> Option<Box<[u8]>> {
         let ids = self.displays.display_ids(id);
         if ids.len() != 1 {
             // Special recipes have no display; transmutations aren't unlocked on joining.
-            return Vec::new();
+            return None;
         }
         let kind = r["type"].as_str().unwrap_or("");
         let item = |n: &str| sync.id("minecraft:item", n).unwrap_or(0);
@@ -449,10 +485,10 @@ impl ServerAdvancements {
                 w.f32(r["experience"].as_f64().unwrap_or(0.0) as f32);
                 (cooking_category(kind, r), vec![&r["ingredient"]])
             }
-            _ => return Vec::new(),
+            _ => return None,
         };
         // The group, the recipe book category and the placement's ingredients.
-        match r["group"].as_str().and_then(|g| self.groups.get(g)) {
+        match r["group"].as_str().and_then(|g| groups.get(g)) {
             Some(g) => w.varint(g + 1),
             None => w.varint(0),
         }
@@ -468,8 +504,8 @@ impl ServerAdvancements {
         }
         // The notification only where the recipe shows one.
         let notify = r["show_notification"].as_bool().unwrap_or(true);
-        w.i8(if notify { flags } else { flags & !1 });
-        vec![w.data]
+        w.i8(if notify { NOTIFY_AND_HIGHLIGHT } else { NOTIFY_AND_HIGHLIGHT & !1 });
+        Some(w.data.into_boxed_slice())
     }
 }
 
@@ -645,6 +681,35 @@ mod tests {
         let entry = RecipeBookEntry::read(&mut r).unwrap();
         assert_eq!(r.remaining(), 0, "the entry ends with its flags");
         (sync, entry)
+    }
+
+    #[test]
+    fn display_flags_are_independent_across_players_and_resource_reloads() {
+        let root = resources(
+            "flags",
+            &[("tool", r#"{"type":"minecraft:smelting","ingredient":"minecraft:raw_copper",
+                "result":{"id":"minecraft:copper_ingot"},"show_notification":false}"#)],
+        );
+        let sync = SyncData::load(&root, &horizon_world::loot::PackOverlay::NONE).unwrap();
+        let read = |sync: &SyncData, flags| {
+            sync.advancements.book_entries("minecraft:tool", sync, flags).remove(0)
+        };
+        let grant = read(&sync, 3);
+        assert_eq!(grant.last(), Some(&2));
+        let initial = read(&sync, 0);
+        assert_eq!(initial.last(), Some(&0));
+        assert_eq!(initial[..initial.len() - 1], grant[..grant.len() - 1]);
+        assert_eq!(grant, read(&sync, 3));
+        let files = [(
+            "recipe/minecraft:tool".to_owned(),
+            vec![br#"{"type":"minecraft:smelting","ingredient":"minecraft:raw_copper",
+               "result":{"id":"minecraft:copper_ingot"},"show_notification":true}"#.to_vec()],
+        )];
+        let overlay = horizon_world::loot::PackOverlay { files: &files };
+        let newer = SyncData::load(&root, &overlay).unwrap();
+        assert_eq!(read(&newer, 3).last(), Some(&3));
+        assert_eq!(read(&sync, 3).last(), Some(&2));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
