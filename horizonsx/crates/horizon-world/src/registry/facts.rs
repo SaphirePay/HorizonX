@@ -9,8 +9,36 @@ use std::{collections::BTreeMap, fmt};
 
 #[derive(Deserialize)]
 pub(super) struct Facts {
+    #[serde(deserialize_with = "state_rows")]
     pub states: Vec<Row>,
     pub defaults: BTreeMap<String, i64>,
+}
+
+/// Intern as rows arrive. Dropping duplicate maps immediately also
+/// reduces peak memory while parsing large registries.
+fn state_rows<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Row>, D::Error> {
+    struct Rows;
+    impl<'de> Visitor<'de> for Rows {
+        type Value = Vec<Row>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("registry states")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<Row>, A::Error> {
+            let mut unique = std::collections::HashSet::<crate::chunk::BlockProperties>::new();
+            let mut rows = Vec::new();
+            while let Some(mut row) = seq.next_element::<Row>()? {
+                let props = &mut row.state.properties;
+                if let Some(known) = unique.get(props) {
+                    *props = known.clone();
+                } else {
+                    unique.insert(props.clone());
+                }
+                rows.push(row);
+            }
+            Ok(rows)
+        }
+    }
+    d.deserialize_seq(Rows)
 }
 
 /// One `states` row: `[name, air, fluid, description, state, ...]`, keeping
@@ -66,11 +94,11 @@ impl<'de> Deserialize<'de> for State {
         Ok(State(match Shape::deserialize(deserializer)? {
             Shape::Name(name) => BlockState {
                 name,
-                properties: BTreeMap::new(),
+                properties: Default::default(),
             },
             Shape::Full { id, properties } => BlockState {
                 name: id,
-                properties,
+                properties: properties.into(),
             },
         }))
     }

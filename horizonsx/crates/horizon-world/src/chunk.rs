@@ -12,7 +12,7 @@ use horizon_core::{
     storage::PackedStorage,
     ticks::{ChunkTicks, SavedTick, TickTypeId},
 };
-use std::{collections::BTreeMap, io};
+use std::{collections::BTreeMap, io, sync::Arc};
 
 fn key(value: &str) -> JavaString {
     JavaString::from(value)
@@ -158,10 +158,101 @@ impl PalettedContainer {
     }
 }
 
+/// Descriptors of different materials often have the same ordered properties.
+/// Share those maps in a registry. An edit to a cloned descriptor detaches
+/// the map, so it cannot mutate other states or invalidate registry keys.
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BlockProperties(Arc<BTreeMap<String, String>>);
+impl std::fmt::Debug for BlockProperties {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+impl<'de> serde::Deserialize<'de> for BlockProperties {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        BTreeMap::<String, String>::deserialize(deserializer).map(Into::into)
+    }
+}
+impl PartialEq<BTreeMap<String, String>> for BlockProperties {
+    fn eq(&self, rhs: &BTreeMap<String, String>) -> bool {
+        self.0.as_ref() == rhs
+    }
+}
+impl serde::Serialize for BlockProperties {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+impl std::ops::Deref for BlockProperties {
+    type Target = BTreeMap<String, String>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for BlockProperties {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+impl From<BTreeMap<String, String>> for BlockProperties {
+    fn from(values: BTreeMap<String, String>) -> Self {
+        Self(Arc::new(values))
+    }
+}
+impl<const N: usize> From<[(String, String); N]> for BlockProperties {
+    fn from(values: [(String, String); N]) -> Self {
+        BTreeMap::from(values).into()
+    }
+}
+impl FromIterator<(String, String)> for BlockProperties {
+    fn from_iter<T: IntoIterator<Item = (String, String)>>(values: T) -> Self {
+        BTreeMap::from_iter(values).into()
+    }
+}
+impl<'a> IntoIterator for &'a BlockProperties {
+    type Item = (&'a String, &'a String);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, String>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+impl IntoIterator for BlockProperties {
+    type Item = (String, String);
+    type IntoIter = std::collections::btree_map::IntoIter<String, String>;
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::unwrap_or_clone(self.0).into_iter()
+    }
+}
+
+#[cfg(test)]
+mod properties_tests {
+    use super::*;
+
+    #[test]
+    fn registry_interns_equal_maps_and_detaches_for_edits() {
+        let data = br#"{"states":[
+            [0,false,false,null,{"id":"a","properties":{"facing":"up","age":"2"}}],
+            [1,false,false,null,{"id":"b","properties":{"age":"2","facing":"up"}}],
+            [2,false,false,null,{"id":"a","properties":{"age":"3","facing":"up"}}]
+        ],"defaults":{"a":0,"b":1}}"#;
+        let registry = BlockRegistry::from_facts_json(&data[..]).unwrap();
+        let first = registry.state(BlockStateId(0)).unwrap();
+        let other = registry.state(BlockStateId(1)).unwrap();
+        assert!(Arc::ptr_eq(&first.properties.0, &other.properties.0));
+        let mut changed = first.clone();
+        changed.properties.insert("age".into(), "3".into());
+        assert!(!Arc::ptr_eq(&changed.properties.0, &first.properties.0));
+        assert_eq!(registry.id(&changed), Some(BlockStateId(2)));
+        assert_eq!(registry.id(first), Some(BlockStateId(0)));
+        assert_eq!(other.properties["age"], "2");
+        assert_eq!(BlockState::from_nbt(&changed.to_nbt()).unwrap(), changed);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BlockState {
     pub name: String,
-    pub properties: BTreeMap<String, String>,
+    pub properties: BlockProperties,
 }
 impl BlockState {
     pub fn to_nbt(&self) -> Tag {
@@ -214,7 +305,7 @@ impl BlockState {
         if let Tag::String(name) = tag {
             return Ok(Self {
                 name: name.to_string().map_err(|e| invalid(e.to_string()))?,
-                properties: BTreeMap::new(),
+                properties: BlockProperties::default(),
             });
         }
         let Some(Tag::String(name)) = tag.get("id") else {
@@ -237,7 +328,7 @@ impl BlockState {
         }
         Ok(Self {
             name: name.to_string().map_err(|e| invalid(e.to_string()))?,
-            properties,
+            properties: properties.into(),
         })
     }
 }
