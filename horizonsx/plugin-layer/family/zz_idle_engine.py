@@ -2,18 +2,7 @@
 EDITS = [
     # The allocator's free pages go back after boot, whose parsing peaks far above what it keeps, and again at a pause.
     ('horizon-threads/src/lib.rs', """/// Give back to the OS the memory the allocator holds free, after something
-""", """/// Let the OS take the pages of a process with nothing to do: they stay its own and come back
-/// as they're touched. Windows; elsewhere what `release_free_memory` frees is all there is.
-pub fn trim_working_set() {
-    #[cfg(windows)]
-    // SAFETY: the pseudo handle of this process, and the documented values for "as little as you can".
-    unsafe {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
-        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-    }
-}
-
-/// `mi_option_page_commit_on_demand` in mimalloc.h (index 40 in v3); the bindings don't name it.
+""", """/// `mi_option_page_commit_on_demand` in mimalloc.h (index 40 in v3); the bindings don't name it.
 const PAGE_COMMIT_ON_DEMAND: libmimalloc_sys::mi_option_t = 40;
 
 /// Whether a new page commits its memory as it fills rather than all at once. A boot's parsing

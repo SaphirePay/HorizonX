@@ -1054,6 +1054,11 @@ impl Game<'_> {
             max_players: props.max_players.max(0) as usize,
         };
         let pause_after = props.pause_when_empty_seconds * 20;
+        // If the server starts empty, most pages touched by the loaders
+        // have no work left. Offer them back once, at the first quiet
+        // cache release. Never do this on a busy start or after a short
+        // player disconnect. Respect servers that disable empty pauses.
+        let mut cold_start = cfg!(windows) && pause_after > 0;
         let idle_timeout = props.player_idle_timeout;
         let mut next = Instant::now();
         self.fns.permission = Some(props.function_permission_level.clamp(0, 4) as u8);
@@ -1086,6 +1091,7 @@ impl Game<'_> {
             } else {
                 state.quiet_ticks = 0;
                 state.released_at = 0;
+                cold_start = false;
             }
             // While paused the chunks on their way don't advance: release then too (what is let go of is
             // safe with chunks in flight, they only refill it).
@@ -1095,6 +1101,12 @@ impl Game<'_> {
             {
                 state.released_at = state.quiet_ticks;
                 self.release_idle_memory();
+                if std::mem::take(&mut cold_start)
+                    && state.empty_ticks < pause_after
+                    && self.streaming.forced.is_empty()
+                {
+                    horizon_threads::trim_working_set();
+                }
             }
             let paused = pause_after > 0 && state.empty_ticks >= pause_after;
             state.paused = paused;

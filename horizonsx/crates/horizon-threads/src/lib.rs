@@ -223,6 +223,18 @@ pub fn configure_allocator() {
     }
 }
 
+/// Return cold startup pages to the Windows standby list while a server
+/// has no players. This reduces the resident set without freeing live
+/// allocations or setting any limit on future working set growth.
+pub fn trim_working_set() {
+    #[cfg(windows)]
+    // SAFETY: This process only. The two SIZE_T(-1) arguments request a one-time trim.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
 /// Give back to the OS the memory the allocator holds free, after something
 /// large was dropped: mimalloc's free pages, then the system heap's, which
 /// native libraries still use: glibc keeps freed pages in the arena of the
