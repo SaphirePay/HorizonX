@@ -2438,6 +2438,7 @@ trait SeededPipeline: Send + Sync {
     ) -> Result<(), String>;
     fn forget_structure_starts(&self);
     /// Let go of the caches that only speed generation up (`OverworldGenerator::trim_caches`).
+    fn release_samples(&self);
     fn trim_caches(&self, generated: &dyn Fn(i32, i32) -> bool) -> String;
     fn ring_positions(&self, worker: &mut WorkerState, set: &str) -> Option<Vec<ChunkPos>>;
     fn spawn_position(&self) -> Result<[i32; 2], GeneratorError>;
@@ -2586,10 +2587,14 @@ where
             structures.forget_starts();
         }
     }
+    fn release_samples(&self) {
+        // Drop buffers after releasing the locks in case another worker
+        // has started a new column. The seed determines both caches.
+        let _biomes = std::mem::take(&mut *self.biome_cache.lock().unwrap());
+        let _carvers = std::mem::take(&mut *self.carver_cache.lock().unwrap());
+    }
     fn trim_caches(&self, generated: &dyn Fn(i32, i32) -> bool) -> String {
-        // Worked out again from the seed when asked: nothing a chunk reads changes.
-        *self.biome_cache.lock().unwrap() = BiomeChunks::default();
-        *self.carver_cache.lock().unwrap() = HashMap::new();
+        self.release_samples();
         if let Some(structures) = &self.structures {
             // Starts first: the settled ones free the templates their pieces held.
             let (starts, kept) = structures.forget_settled_starts(generated);
@@ -3281,6 +3286,11 @@ impl OverworldGenerator {
     /// `generated` tells the chunks already generated (saved): structures all inside them let go too.
     pub fn trim_caches(&self, generated: &dyn Fn(i32, i32) -> bool) -> String {
         self.pipeline.trim_caches(generated)
+    }
+    /// Give back seed-derived samples after the last generation worker
+    /// settles. Keep structure starts and all pending decoration intact.
+    pub fn release_samples(&self) {
+        self.pipeline.release_samples();
     }
     /// The chunks an older version generated, which new chunks blend with
     /// (`Blender.of`); set once, before chunks are generated.

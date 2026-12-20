@@ -2911,6 +2911,9 @@ impl Game<'_> {
         let mode = MODE.get_or_init(|| {
             std::env::var("HORIZON_COOL_CHUNKS").ok().map(|v| v.trim() == "1")
         });
+        if single_region && *mode != Some(false) && !self.pregen_runs_here() {
+            self.streaming.compact_idle_border(horizon_client::vanillagen::compact_proto);
+        }
         let automatic = single_region
             && !self.region_worker
             && self.settings.render_distance > self.settings.simulation_distance.saturating_add(2);

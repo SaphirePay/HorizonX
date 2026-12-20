@@ -317,6 +317,54 @@ fn proto_chunks_are_viewed_once_per_state() {
 /// centre decorated (writing into all nine chunks), saved and restored onto
 /// chunks generated again finishes into the same columns.
 #[test]
+fn parked_neighbours_still_decorate_and_finish_identically() {
+    use horizon_client::vanillagen::{VanillaTerrain, compact_proto, proto_heap_bytes};
+
+    let Some(root) = resources() else { return };
+    let assets = Assets::load(&root).unwrap();
+    let biomes = Biomes::load(&root).unwrap();
+    let generate = |park: bool| {
+        let generator =
+            VanillaTerrain::new(&root.join("worldgen"), assets.registry, &biomes, 1234).unwrap();
+        let mut worker = generator.worker();
+        let mut region: [Proto; 9] = std::array::from_fn(|i| {
+            generator.proto(&mut worker, -61 + (i % 3) as i32, 9 + (i / 3) as i32)
+        });
+        if park {
+            let dense: usize = region.iter().map(proto_heap_bytes).sum();
+            generator.idle(&mut worker);
+            generator.pool_idle();
+            for proto in &mut region {
+                compact_proto(proto);
+            }
+            assert!(region.iter().map(proto_heap_bytes).sum::<usize>() < dense);
+        }
+        generator.decorate(&mut worker, &mut region);
+        if park {
+            for proto in &mut region {
+                compact_proto(proto);
+            }
+        }
+        region.map(|p| generator.finish(p))
+    };
+    for (a, b) in generate(false).into_iter().zip(generate(true)) {
+        assert_eq!((a.x, a.z), (b.x, b.z));
+        assert_eq!(a.sections.len(), b.sections.len());
+        for (x, y) in a.sections.iter().zip(&b.sections) {
+            assert_eq!(x.blocks, y.blocks);
+            assert_eq!(x.biomes, y.biomes);
+        }
+        assert_eq!(a.postprocess, b.postprocess);
+        assert_eq!(a.entities, b.entities);
+        assert_eq!(a.structure_refs, b.structure_refs);
+        assert_eq!(
+            format!("{:?}", a.block_entities),
+            format!("{:?}", b.block_entities)
+        );
+    }
+}
+
+#[test]
 fn saved_proto_chunks_restore_exactly() {
     use horizon_client::{
         save::{Persistent, SaveDir},

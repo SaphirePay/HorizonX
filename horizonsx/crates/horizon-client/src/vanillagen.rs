@@ -75,6 +75,12 @@ enum VanillaProto {
     Ready(Box<ProtoChunk>),
     Failed(i32, i32),
 }
+/// Pack a border chunk while it waits for neighbouring terrain to arrive.
+pub fn compact_proto(proto: &mut crate::streaming::Proto) {
+    if let Some(VanillaProto::Ready(chunk)) = proto.downcast_mut::<VanillaProto>() {
+        chunk.terrain.compact_sections();
+    }
+}
 /// About the heap bytes a proto chunk of this generator holds (HorizonsX's memory report).
 pub fn proto_heap_bytes(proto: &crate::streaming::Proto) -> usize {
     match proto.downcast_ref::<VanillaProto>() {
@@ -760,6 +766,9 @@ impl ChunkGenerator for VanillaTerrain {
     }
     fn idle(&self, worker: &mut GeneratorWorker) {
         worker.release();
+    }
+    fn pool_idle(&self) {
+        self.generator.release_samples();
     }
     fn lod_surface(
         &self,

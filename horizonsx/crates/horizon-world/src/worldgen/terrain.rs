@@ -230,6 +230,14 @@ fn local_index(x: i32, y: i32, z: i32) -> usize {
 }
 
 impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
+    /// Shrink the block storage while this proto waits for its neighbours.
+    /// Heightmaps, structure data and pending updates remain live.
+    pub fn compact_sections(&mut self) {
+        for section in &mut self.blocks.sections {
+            section.compact();
+        }
+    }
+
     /// The heap bytes its sections, heightmaps and postprocessing marks hold (memory reports;
     /// the scheduled ticks are left out).
     pub fn heap_bytes(&self) -> usize {
@@ -1071,6 +1079,37 @@ mod tests {
             ),
         ]))
         .unwrap()
+    }
+
+    #[test]
+    fn parked_section_preserves_reads_writes_and_vertical_runs() {
+        let registry = test_registry();
+        let air = BlockStateId(0);
+        let mut section = GenSection::uniform(air, &registry).unwrap();
+        let mut reference = [0u32; 4096];
+        for (i, cell) in reference.iter_mut().enumerate() {
+            *cell = if (i / 256) % 2 == 0 { 2 } else { 0 };
+            section.set(i, BlockStateId(*cell)).unwrap();
+        }
+        let before = section.heap_bytes();
+        let nbt = section.to_nbt().unwrap();
+        section.compact();
+        assert!(section.heap_bytes() < before / 2);
+        assert_eq!(section.to_nbt().unwrap(), nbt);
+        for (i, &v) in reference.iter().enumerate() {
+            assert_eq!(section.state(i).0, v);
+        }
+        assert_eq!(section.set(21, BlockStateId(3)).unwrap(), BlockStateId(2));
+        reference[21] = 3;
+        section.compact();
+        assert_eq!(section.fill_run(2, 1, 4, 11, BlockStateId(2), air).unwrap(), 6);
+        for y in 1..12 {
+            reference[local_index(2, y, 4)] = 2;
+        }
+        section.compact();
+        let mut actual = [0; 4096];
+        section.fill_states(&mut actual);
+        assert_eq!(actual, reference);
     }
 
     #[test]

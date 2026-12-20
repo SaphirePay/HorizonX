@@ -91,6 +91,9 @@ pub trait ChunkGenerator: Send + Sync + 'static {
     /// The worker has had nothing to do for [`IDLE_RELEASE`]: give back what
     /// it keeps between jobs only to go faster.
     fn idle(&self, _worker: &mut Self::Worker) {}
+    /// The last worker to settle releases shared sample caches. As another
+    /// job may start at any time, only discard data that can be recomputed.
+    fn pool_idle(&self) {}
     fn proto(&self, worker: &mut Self::Worker, x: i32, z: i32) -> Proto;
     fn decorates(&self) -> bool {
         false
@@ -398,6 +401,8 @@ pub struct Streaming {
     threads: Vec<thread::JoinHandle<()>>,
     /// Worker count used to bound in-flight jobs, excluding lighting helpers.
     workers: usize,
+    /// Remaining border columns in this idle period. None once work resumes.
+    idle_border: Option<Vec<(i32, i32)>>,
     order: u64,
     /// Ticks since the columns and protos that fell out of range were swept.
     scan_age: u8,
@@ -884,6 +889,7 @@ impl Streaming {
                                             // are idle too, even with players still connected.
                                             if decorates {
                                                 crate::light::release_scratch();
+                                                generator.pool_idle();
                                             }
                                             horizon_threads::release_free_memory();
                                         }
@@ -1002,6 +1008,7 @@ impl Streaming {
             non_air_sections,
             threads,
             workers,
+            idle_border: None,
             order: 0,
             scan_age: 0,
             scan_area: ((i32::MIN, i32::MIN), i32::MIN),
@@ -1442,6 +1449,34 @@ impl Streaming {
     pub fn is_meshing(&self, section: (i32, i32, i32)) -> bool {
         self.meshing.contains_key(&section)
     }
+    /// The unfinished ring is needed for future decoration, but its dense
+    /// generation buffers need not stay resident. Touch only protos owned by
+    /// this thread, once per idle period, with bounded work on each tick.
+    pub fn compact_idle_border(&mut self, mut compact: impl FnMut(&mut Proto)) {
+        if self.shared.released.load(Ordering::Relaxed) != self.threads.len() || self.busy() {
+            self.idle_border = None;
+            return;
+        }
+        let todo = self.idle_border.get_or_insert_with(|| self.protos.keys().copied().collect());
+        if todo.is_empty() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        for _ in 0..4 {
+            let Some(key) = todo.pop() else { break };
+            if let Some(Some(proto)) = self.protos.get_mut(&key) {
+                compact(proto);
+                self.light_views.remove(&key);
+            }
+            if started.elapsed() >= std::time::Duration::from_millis(1) {
+                break;
+            }
+        }
+        if todo.is_empty() {
+            todo.shrink_to_fit();
+        }
+    }
+
     pub fn pending(&self) -> usize {
         let work = self.shared.work.jobs.lock().unwrap().len();
         work + self.shared.light.jobs.lock().unwrap().len()

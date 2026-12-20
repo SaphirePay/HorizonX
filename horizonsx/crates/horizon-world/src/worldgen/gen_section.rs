@@ -9,12 +9,16 @@ use crate::{
     nbt::Tag,
     registry::{BlockRegistry, BlockStateId},
 };
+use horizon_core::paletted::{PalettedContainer, Strategy, ceil_log2};
 use std::io;
 
 enum Store {
     Uniform(BlockStateId),
     Narrow(Box<[u16; 4096]>),
     Wide(Box<[u32; 4096]>),
+    /// A partially generated neighbour held at the edge of a stationary
+    /// view. Only used after the generation workers have become idle.
+    Packed(Box<PalettedContainer>),
 }
 
 pub struct GenSection<'r> {
@@ -42,6 +46,7 @@ impl<'r> GenSection<'r> {
             Store::Uniform(_) => 0,
             Store::Narrow(_) => 4096 * 2,
             Store::Wide(_) => 4096 * 4,
+            Store::Packed(ref p) => std::mem::size_of::<PalettedContainer>() + p.heap_bytes(),
         }
     }
     pub fn get(&self, index: usize) -> io::Result<BlockStateId> {
@@ -57,6 +62,7 @@ impl<'r> GenSection<'r> {
             Store::Uniform(state) => *state,
             Store::Narrow(values) => BlockStateId(u32::from(values[index & 4095])),
             Store::Wide(values) => BlockStateId(values[index & 4095]),
+            Store::Packed(values) => BlockStateId(values.get(index & 4095)),
         }
     }
     /// Every state in index order.
@@ -69,10 +75,41 @@ impl<'r> GenSection<'r> {
                 }
             }
             Store::Wide(values) => out.copy_from_slice(&values[..]),
+            Store::Packed(values) => values.unpack(&mut out[..]),
         }
     }
+    /// Keep the exact block states rather than generating the border again.
+    /// Decoration may have already written into a neighbouring section.
+    pub(super) fn compact(&mut self) {
+        if matches!(self.store, Store::Uniform(_) | Store::Packed(_)) {
+            return;
+        }
+        let mut values = [0u32; 4096];
+        self.fill_states(&mut values);
+        let strategy = Strategy::blocks(ceil_log2(self.registry.len()));
+        let palette = PalettedContainer::from_values(strategy, &values);
+        if let Some(state) = palette.uniform() {
+            self.store = Store::Uniform(BlockStateId(state));
+            return;
+        }
+        let packed = palette.frozen().unwrap_or(palette);
+        if std::mem::size_of::<PalettedContainer>() + packed.heap_bytes() < self.heap_bytes() {
+            self.store = Store::Packed(Box::new(packed));
+        }
+    }
+
     /// Holds each block's state, for a write of `state` to differ from the rest.
     fn spread(&mut self, state: BlockStateId) {
+        if let Store::Packed(packed) = &self.store {
+            let mut values = Box::new([0u32; 4096]);
+            packed.unpack(&mut values[..]);
+            self.store = if self.registry.len() <= usize::from(u16::MAX) + 1 {
+                Store::Narrow(Box::new(std::array::from_fn(|i| values[i] as u16)))
+            } else {
+                Store::Wide(values)
+            };
+            return;
+        }
         let Store::Uniform(fill) = self.store else {
             if let Store::Narrow(values) = &self.store
                 && state.0 > u32::from(u16::MAX)
@@ -101,7 +138,7 @@ impl<'r> GenSection<'r> {
         }
         self.spread(state);
         match &mut self.store {
-            Store::Uniform(_) => unreachable!("spread before a differing write"),
+            Store::Uniform(_) | Store::Packed(_) => unreachable!("spread before a differing write"),
             Store::Narrow(values) => values[index] = state.0 as u16,
             Store::Wide(values) => values[index] = state.0,
         }
@@ -140,7 +177,7 @@ impl<'r> GenSection<'r> {
         self.spread(state);
         let mut added = 0u16;
         match &mut self.store {
-            Store::Uniform(_) => unreachable!("spread before a differing write"),
+            Store::Uniform(_) | Store::Packed(_) => unreachable!("spread before a differing write"),
             Store::Narrow(values) => {
                 for y in y_start..y_start + len {
                     let slot = &mut values[index(y)];

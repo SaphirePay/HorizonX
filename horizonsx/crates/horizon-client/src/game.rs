@@ -18019,9 +18019,13 @@ impl<'a> Game<'a> {
                 .join(".horizon-title"),
             horizon_client::save::LevelShape::OVERWORLD,
         ));
-        let prepared = prepared
-            .map(Ok)
-            .unwrap_or_else(|| GameCpuResources::load(&root))?;
+        let prepared = match prepared {
+            Some(cpu) => cpu,
+            // Players have their own creative tabs. Use the same shared
+            // resources as the region games on a dedicated server.
+            None if options.dedicated.is_some() => with_lean_game(|| GameCpuResources::load(&root))?,
+            None => GameCpuResources::load(&root)?,
+        };
         let world = World::new(res.facts().air, 0);
         let tutorial = tutorial::Tutorial::new(tutorial::Step::from_option(
             settings.file.int("tutorialStep"),
