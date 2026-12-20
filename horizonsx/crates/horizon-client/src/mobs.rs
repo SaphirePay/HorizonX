@@ -411,10 +411,29 @@ pub struct MobTypes {
 }
 impl MobTypes {
     pub fn load(root: &Path) -> crate::Result<Self> {
+        Self::load_types(root, true)
+    }
+
+    /// Keep the same list of supported mobs and all their simulation
+    /// attributes. The dedicated server never animates a model's polygons.
+    pub fn for_server(root: &Path) -> crate::Result<Self> {
+        Self::load_types(root, false)
+    }
+
+    fn load_types(root: &Path, draws: bool) -> crate::Result<Self> {
         let bytes = fs::read(root.join("entity-types.json"))?;
         let types: Value = serde_json::from_slice(&bytes)?;
         let exact = exact_attributes(&bytes);
-        let models: Value = serde_json::from_slice(&fs::read(root.join("entity-models.json"))?)?;
+        let models: Value = {
+            let bytes = fs::read(root.join("entity-models.json"))?;
+            if draws {
+                serde_json::from_slice(&bytes)?
+            } else {
+                // Missing model keys exclude the same mob types as on a client.
+                let keys: HashMap<String, serde::de::IgnoredAny> = serde_json::from_slice(&bytes)?;
+                Value::Object(keys.into_keys().map(|k| (k, Value::Null)).collect())
+            }
+        };
         let item_tags =
             crate::items::load_tags(root, "item", &horizon_world::loot::PackOverlay::NONE)
                 .unwrap_or_default();
@@ -443,7 +462,7 @@ impl MobTypes {
             let defaults = exact.get(&id).cloned().unwrap_or_default();
             let attr = |k: &str| defaults.get(&format!("minecraft:{k}")).copied();
             let mut layers = HashMap::new();
-            if let Some(all) = models.as_object() {
+            if draws && let Some(all) = models.as_object() {
                 for prefix in def.layer_prefixes() {
                     let start = format!("minecraft:{prefix}#");
                     for (k, v) in all.iter().filter(|(k, _)| k.starts_with(&start)) {

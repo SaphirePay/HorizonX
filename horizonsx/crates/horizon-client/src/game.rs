@@ -19229,7 +19229,7 @@ fn gameplay_tables(
         // (and the client-side tables in `load_core`) rather than after them all.
         let early = early.then(|| {
             let (facts, behaviour_json, gameplay_projection) = (&facts, &behaviour_json, &gameplay_projection);
-            scope.spawn(move || load_rest_gameplay(root, assets.registry, facts, behaviour_json, gameplay_projection, true, None))
+            scope.spawn(move || load_rest_gameplay(root, assets.registry, facts, behaviour_json, gameplay_projection, true, false, None))
         });
         let motion =
             horizon_client::telemetry::boot_timed("motion", || MotionResources::load_with_facts(root, assets, &facts)).map_err(|e| e.to_string());
@@ -19519,6 +19519,7 @@ fn load_rest_gameplay(
     behaviour_json: &serde_json::Value,
     gameplay_projection: &[horizon_client::blocks::GameplayProjection],
     parallel: bool,
+    draws: bool,
     progress: Option<(&Progress, Instant)>,
 ) -> std::result::Result<RestGameplay, String> {
     let overlay = &horizon_world::loot::PackOverlay::NONE;
@@ -19541,7 +19542,9 @@ fn load_rest_gameplay(
     let load_behaviours =
         || horizon_client::telemetry::boot_timed("behaviours", || Behaviours::load_with_gameplay(registry, root, behaviour_json, gameplay_projection));
     let load_mobs = || -> Result<_> {
-        let mob_types: HashMap<_, _> = horizon_client::telemetry::boot_timed("mob types", || MobTypes::load(root))?
+        let mob_types: HashMap<_, _> = horizon_client::telemetry::boot_timed("mob types", || {
+            if draws { MobTypes::load(root) } else { MobTypes::for_server(root) }
+        })?
             .types
             .into_iter()
             .map(|(k, v)| (k, Arc::new(v)))
@@ -19648,12 +19651,12 @@ fn load_world_rest(
         std::thread::scope(|scope| {
             let block_entity_render = scope.spawn(|| text(load_block_entity_render()));
             let animate = scope.spawn(|| text(load_animate()));
-            let gameplay = load_rest_gameplay(root, registry, facts, behaviour_json, gameplay_projection, true, Some((progress, started)));
+            let gameplay = load_rest_gameplay(root, registry, facts, behaviour_json, gameplay_projection, true, draws, Some((progress, started)));
             (gameplay, block_entity_render.join().unwrap(), animate.join().unwrap())
         })
     } else {
         (
-            load_rest_gameplay(root, registry, facts, behaviour_json, gameplay_projection, false, Some((progress, started))),
+            load_rest_gameplay(root, registry, facts, behaviour_json, gameplay_projection, false, draws, Some((progress, started))),
             text(load_block_entity_render()),
             text(load_animate()),
         )
