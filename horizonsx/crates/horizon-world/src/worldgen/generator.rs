@@ -1810,10 +1810,10 @@ where
     }
     /// ChunkGenerator.getBaseHeight: the first free Y above the noise column
     /// (with aquifers, without terrain adaptation) for a heightmap type.
-    fn base_height(&self, x: i32, z: i32, kind: HeightmapType) -> i32 {
+    fn base_height(&self, x: i32, z: i32, kind: HeightmapType, surfaces: &mut HashMap<i64, i32>) -> i32 {
         let (min, _) = self.column_range();
         let mut found = min;
-        self.noise_column(x, z, &mut |y, state| {
+        self.noise_column(x, z, surfaces, &mut |y, state| {
             if kind.is_opaque(self.data.states.get(state)) {
                 found = y + 1;
                 return true;
@@ -1825,13 +1825,19 @@ where
     /// ChunkGenerator.getBaseColumn: opacity of each noise-column state for
     /// a heightmap type, indexed from the minimum Y.
     fn base_column(&self, x: i32, z: i32, kind: HeightmapType) -> Vec<bool> {
-        self.base_columns(x, z, &[kind]).pop().unwrap_or_default()
+        self.base_columns(x, z, &[kind], &mut HashMap::new()).pop().unwrap_or_default()
     }
     /// One noise-column pass, as opacities for each heightmap kind.
-    fn base_columns(&self, x: i32, z: i32, kinds: &[HeightmapType]) -> Vec<Vec<bool>> {
+    fn base_columns(
+        &self,
+        x: i32,
+        z: i32,
+        kinds: &[HeightmapType],
+        surfaces: &mut HashMap<i64, i32>,
+    ) -> Vec<Vec<bool>> {
         let (min, height) = self.column_range();
         let mut columns = vec![vec![false; height as usize]; kinds.len()];
-        self.noise_column(x, z, &mut |y, state| {
+        self.noise_column(x, z, surfaces, &mut |y, state| {
             let state = self.data.states.get(state);
             for (column, kind) in columns.iter_mut().zip(kinds) {
                 column[(y - min) as usize] = kind.is_opaque(state);
@@ -1843,12 +1849,12 @@ where
     /// ChunkGenerator.getBaseColumn's blocks, by what structures test
     /// (BlockState.isSolid is blocksMotion for the noise's blocks, which
     /// are never cobwebs or bamboo saplings).
-    fn noise_blocks(&self, x: i32, z: i32) -> super::structure::start::NoiseColumn {
+    fn noise_blocks(&self, x: i32, z: i32, surfaces: &mut HashMap<i64, i32>) -> super::structure::start::NoiseColumn {
         use super::structure::start::{NoiseBlock, NoiseColumn};
         let (min, height) = self.column_range();
         let mut blocks = vec![NoiseBlock::Air; height as usize];
         let registry = self.data.registry;
-        self.noise_column(x, z, &mut |y, state| {
+        self.noise_column(x, z, surfaces, &mut |y, state| {
             let props = self.data.states.get(state);
             blocks[(y - min) as usize] = if props.is_air() {
                 NoiseBlock::Air
@@ -1865,7 +1871,14 @@ where
         NoiseColumn { min, blocks }
     }
     /// iterateNoiseColumn from the top down until `visit` returns true.
-    fn noise_column(&self, x: i32, z: i32, visit: &mut dyn FnMut(i32, BlockStateId) -> bool) {
+    /// `surfaces` are the aquifer's surface levels known so far (`WorkerState::surface_levels`).
+    fn noise_column(
+        &self,
+        x: i32,
+        z: i32,
+        surfaces: &mut HashMap<i64, i32>,
+        visit: &mut dyn FnMut(i32, BlockStateId) -> bool,
+    ) {
         // `FlatLevelSource.getBaseHeight` and `getBaseColumn`: the layers, and air above them.
         if let Some(flat) = &self.flat {
             let air = self.data.registry.default_state("minecraft:air");
@@ -1894,7 +1907,7 @@ where
             Some(samplers) => match RegistryAquiferBlockStates::new(self.data.registry)
                 .ok()
                 .and_then(|blocks| {
-                    NoiseBasedAquifer::new(
+                    NoiseBasedAquifer::new_with_surfaces(
                         AquiferSamplers::new(samplers.clone()),
                         self.picker,
                         self.root
@@ -1903,6 +1916,7 @@ where
                         blocks,
                         volume,
                         &mut context,
+                        std::mem::take(surfaces),
                     )
                     .ok()
                 }) {
@@ -1914,28 +1928,43 @@ where
                 self.data.registry.default_state("minecraft:air").unwrap(),
             )),
         };
-        let mut density = vec![0.; height as usize];
-        if self
-            .router
-            .get(RouterField::FinalDensity)
-            .sample_volume(&mut context, &mut density, volume)
-            .is_err()
-        {
-            return;
-        }
-        for y in (0..height).rev() {
-            let state = aquifer
-                .compute_substance(
-                    &mut context,
-                    [x, min + y, z],
-                    f64::from(density[y as usize]),
-                )
-                .ok()
-                .flatten()
-                .unwrap_or(self.settings.default_block);
-            if visit(min + y, state) {
-                return;
+        // From the top down in slabs that start where the whole column's cells do
+        // (`y_slab`'s rule), the same values: a search for the surface stops
+        // before the caves are worked out.
+        let final_density = self.router.get(RouterField::FinalDensity);
+        let mut density = Vec::new();
+        let mut end = height;
+        'column: while end > 0 {
+            let start = ((min + end - 1).div_euclid(48) * 48 - min).max(0);
+            let Ok(slab) = volume.y_layers(start as usize, (end - start) as usize) else {
+                break;
+            };
+            density.clear();
+            density.resize(slab.size(), 0.);
+            if final_density
+                .sample_volume(&mut context, &mut density, slab)
+                .is_err()
+            {
+                break;
             }
+            for y in (start..end).rev() {
+                let state = aquifer
+                    .compute_substance(
+                        &mut context,
+                        [x, min + y, z],
+                        f64::from(density[(y - start) as usize]),
+                    )
+                    .ok()
+                    .flatten()
+                    .unwrap_or(self.settings.default_block);
+                if visit(min + y, state) {
+                    break 'column;
+                }
+            }
+            end = start;
+        }
+        if let Some(kept) = aquifer.take_surface_levels() {
+            *surfaces = kept;
         }
     }
 }
@@ -1960,7 +1989,7 @@ where
         if let Some(h) = self.worker.heights.get(&(x, z, kind as u8)) {
             return *h;
         }
-        let h = self.pipeline.base_height(x, z, kind);
+        let h = self.pipeline.base_height(x, z, kind, &mut self.worker.surface_levels);
         if self.worker.heights.len() > 65536 {
             self.worker.heights.clear();
         }
@@ -2032,10 +2061,10 @@ where
         self.pipeline.base_column(x, z, kind)
     }
     fn base_columns(&mut self, x: i32, z: i32, kinds: &[HeightmapType]) -> Vec<Vec<bool>> {
-        self.pipeline.base_columns(x, z, kinds)
+        self.pipeline.base_columns(x, z, kinds, &mut self.worker.surface_levels)
     }
     fn noise_column(&mut self, x: i32, z: i32) -> super::structure::start::NoiseColumn {
-        self.pipeline.noise_blocks(x, z)
+        self.pipeline.noise_blocks(x, z, &mut self.worker.surface_levels)
     }
     fn cold_enough_to_snow(&mut self, biome: BiomeId, pos: [i32; 3]) -> bool {
         let sea = self.pipeline.settings.sea_level;
@@ -2767,7 +2796,7 @@ where
             }
             false
         };
-        self.noise_column(x, z, &mut visit);
+        self.noise_column(x, z, &mut HashMap::new(), &mut visit);
         let (height, state) = top?;
         // A superflat surface is its top layer, with its one biome.
         if self.flat.is_some() {

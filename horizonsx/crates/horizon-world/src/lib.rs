@@ -95,6 +95,7 @@ pub mod movement_support;
 pub mod nbt;
 pub mod object_open_map;
 pub mod object_open_set;
+pub mod pack;
 pub mod piston_movement;
 pub mod piston_push;
 pub mod piston_shape;

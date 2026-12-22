@@ -58,6 +58,16 @@ impl<P: PositionalRandom, S: MaterialSurfaceQueries> MaterialSurfaceQueries
     ) -> Result<usize, DecodeError> {
         self.surface.bind_density(sampler, eager)
     }
+    fn bind_vein(
+        &mut self,
+        sampler: Arc<dyn horizon_core::density::DensitySampler>,
+        gate: bool,
+    ) -> Result<usize, DecodeError> {
+        self.surface.bind_vein(sampler, gate)
+    }
+    fn never_positive(&self, index: usize, x: i32, z: i32, low: i32, high: i32) -> bool {
+        self.surface.never_positive(index, x, z, low, high)
+    }
     fn density(&mut self, index: usize, position: BlockPos) -> Result<f32, MaterialRuleError> {
         self.surface.density(index, position)
     }

@@ -236,7 +236,10 @@ impl DensitySampler for InterpolatedSampler {
                 max = max.max(value);
             }
         }
-        Some((min, max))
+        // An interpolated value is summed up its cell in `f32`, so it can pass a
+        // corner by a few units in the last place.
+        let slack = min.abs().max(max.abs()) * 1.0e-5;
+        Some((min - slack, max + slack))
     }
     fn sample_value(
         &self,

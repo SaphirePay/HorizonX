@@ -45,8 +45,24 @@ impl RangeChoiceSampler {
 impl DensitySampler for RangeChoiceSampler {
     fn prepare(&self, context: &mut SamplerContext, volume: DensityVolume) -> Result<(), SampleError> {
         self.input.prepare(context, volume)?;
-        self.when_in_range.prepare(context, volume)?;
-        self.when_out_of_range.prepare(context, volume)
+        // A side the whole volume never takes is never sampled (`fill_where`).
+        let bottom = volume.minimum()[1];
+        let top = bottom.saturating_add((volume.sizes()[1] as i32 - 1).saturating_mul(volume.steps()[1]));
+        let (mut inside, mut outside) = (true, true);
+        if volume.sizes()[1] > 1
+            && let Some((low, high)) = self.input.layer_bounds(context, volume, [bottom, top])
+        {
+            let (min, max) = (f64::from(self.min_inclusive), f64::from(self.max_exclusive));
+            inside = !(high < min || low >= max);
+            outside = !(low >= min && high < max);
+        }
+        if inside {
+            self.when_in_range.prepare(context, volume)?;
+        }
+        if outside {
+            self.when_out_of_range.prepare(context, volume)?;
+        }
+        Ok(())
     }
     fn layer_bounds(&self, context: &SamplerContext, volume: DensityVolume, y: [i32; 2]) -> Option<(f64, f64)> {
         let (low, high) = self.input.layer_bounds(context, volume, y)?;

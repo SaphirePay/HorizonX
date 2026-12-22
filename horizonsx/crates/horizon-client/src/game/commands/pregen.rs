@@ -261,8 +261,10 @@ impl Game<'_> {
             if now >= until {
                 break;
             }
+            // Nobody waits for a pregenerated chunk: handled a few at a time.
+            let batch = self.pregen_runs_here();
             self.streaming
-                .wait((until - now).min(Duration::from_millis(5)));
+                .wait_batch((until - now).min(Duration::from_millis(5)), batch);
             self.update_world();
         }
     }

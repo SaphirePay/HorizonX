@@ -198,11 +198,34 @@ impl Beardifier {
             }
         }
     }
-    /// `sample_unchecked` over the pieces and junctions `reaching` found for the
-    /// point's column, with no mods' kernels.
-    fn sample_reaching(&self, [x, y, z]: [i32; 3], pieces: &[usize], junctions: &[usize]) -> f32 {
-        let mut value = 0.;
+    /// `sample_unchecked` of each height of a column (`first`, then every `step`),
+    /// over the pieces and junctions `reaching` found for it, with no mods'
+    /// kernels: `column` starts at 0 and gets each term in the same order, only at
+    /// the heights where it can be other than 0.
+    fn add_reaching(
+        &self,
+        [x, z]: [i32; 2],
+        [first, step]: [i32; 2],
+        pieces: &[usize],
+        junctions: &[usize],
+        column: &mut [f32],
+    ) {
         let kernel = kernel();
+        // The column's samples from `low` to `high`, with their heights.
+        fn between(
+            column: &mut [f32],
+            [first, step]: [i32; 2],
+            [low, high]: [i64; 2],
+        ) -> impl Iterator<Item = (i32, &mut f32)> {
+            let (first, step) = (i64::from(first), i64::from(step.max(1)));
+            let len = column.len() as i64;
+            let start = (low - first + step - 1).div_euclid(step).clamp(0, len);
+            let end = ((high - first).div_euclid(step) + 1).clamp(start, len);
+            column[start as usize..end as usize]
+                .iter_mut()
+                .enumerate()
+                .map(move |(i, value)| ((first + (start + i as i64) * step) as i32, value))
+        }
         for &index in pieces {
             let piece = &self.pieces[index];
             let low = piece.bounds.minimum;
@@ -210,36 +233,40 @@ impl Beardifier {
             let dx = 0.max(low[0].wrapping_sub(x).max(x.wrapping_sub(high[0])));
             let dz = 0.max(low[2].wrapping_sub(z).max(z.wrapping_sub(high[2])));
             let ground = low[1].wrapping_add(piece.ground_level_delta);
-            let dy = y.wrapping_sub(ground);
-            let distance_y = match piece.adjustment {
-                TerrainAdjustment::None => 0,
-                TerrainAdjustment::Bury | TerrainAdjustment::BeardThin => dy,
-                TerrainAdjustment::BeardBox => {
-                    0.max(ground.wrapping_sub(y).max(y.wrapping_sub(high[1])))
-                }
-                TerrainAdjustment::Encapsulate => {
-                    0.max(low[1].wrapping_sub(y).max(y.wrapping_sub(high[1])))
-                }
+            let (bottom, top) = match piece.adjustment {
+                TerrainAdjustment::None => continue,
+                TerrainAdjustment::Bury | TerrainAdjustment::BeardThin => (ground, ground),
+                TerrainAdjustment::BeardBox => (ground, high[1].max(ground)),
+                TerrainAdjustment::Encapsulate => (low[1], high[1].max(low[1])),
             };
-            value += match piece.adjustment {
-                TerrainAdjustment::None => 0.,
-                TerrainAdjustment::Bury => bury(dx as f32, distance_y as f32 / 2., dz as f32),
-                TerrainAdjustment::BeardThin | TerrainAdjustment::BeardBox => {
-                    beard(kernel, dx, distance_y, dz, dy) * 0.8
-                }
-                TerrainAdjustment::Encapsulate => {
-                    bury(dx as f32 / 2., distance_y as f32 / 2., dz as f32 / 2.) * 0.8
-                }
-            };
+            let reach = [i64::from(bottom) - 12, i64::from(top) + 12];
+            for (y, value) in between(column, [first, step], reach) {
+                let dy = y.wrapping_sub(ground);
+                *value += match piece.adjustment {
+                    TerrainAdjustment::None => 0.,
+                    TerrainAdjustment::Bury => bury(dx as f32, dy as f32 / 2., dz as f32),
+                    TerrainAdjustment::BeardThin => beard(kernel, dx, dy, dz, dy) * 0.8,
+                    TerrainAdjustment::BeardBox => {
+                        let distance = 0.max(ground.wrapping_sub(y).max(y.wrapping_sub(high[1])));
+                        beard(kernel, dx, distance, dz, dy) * 0.8
+                    }
+                    TerrainAdjustment::Encapsulate => {
+                        let distance = 0.max(low[1].wrapping_sub(y).max(y.wrapping_sub(high[1])));
+                        bury(dx as f32 / 2., distance as f32 / 2., dz as f32 / 2.) * 0.8
+                    }
+                };
+            }
         }
         for &index in junctions {
             let junction = &self.junctions[index];
             let dx = x.wrapping_sub(junction.source_x);
-            let dy = y.wrapping_sub(junction.source_ground_y);
             let dz = z.wrapping_sub(junction.source_z);
-            value += beard(kernel, dx, dy, dz, dy) * 0.4;
+            let ground = i64::from(junction.source_ground_y);
+            for (y, value) in between(column, [first, step], [ground - 12, ground + 12]) {
+                let dy = y.wrapping_sub(junction.source_ground_y);
+                *value += beard(kernel, dx, dy, dz, dy) * 0.4;
+            }
         }
-        value
     }
     fn sample_unchecked(&self, [x, y, z]: [i32; 3]) -> f32 {
         let mut value = 0.;
@@ -401,6 +428,22 @@ impl DensitySampler for Beardifier {
                 let column_z = minimum[2].wrapping_add(z.wrapping_mul(steps[2]));
                 if by_column {
                     self.reaching(column_x, column_z, &mut pieces, &mut junctions);
+                    if low[1] > high[1] || (pieces.is_empty() && junctions.is_empty()) {
+                        continue;
+                    }
+                    let start = volume
+                        .index([x as usize, low[1] as usize, z as usize])
+                        .expect("bounded structure density indices");
+                    let column = &mut buffer[start..=start + (high[1] - low[1]) as usize];
+                    let first = minimum[1].wrapping_add(low[1].wrapping_mul(steps[1]));
+                    self.add_reaching(
+                        [column_x, column_z],
+                        [first, steps[1]],
+                        &pieces,
+                        &junctions,
+                        column,
+                    );
+                    continue;
                 }
                 for y in low[1]..=high[1] {
                     let index = volume
@@ -411,11 +454,7 @@ impl DensitySampler for Beardifier {
                         minimum[1].wrapping_add(y.wrapping_mul(steps[1])),
                         column_z,
                     ];
-                    buffer[index] = if by_column {
-                        self.sample_reaching(point, &pieces, &junctions)
-                    } else {
-                        self.sample_unchecked(point)
-                    };
+                    buffer[index] = self.sample_unchecked(point);
                 }
             }
         }
@@ -487,6 +526,73 @@ mod tests {
         // nothing does.
         assert_eq!(sample(&b, [2, -3, 2]), 0.);
         assert_eq!(sample(&b, [17, 2, 2]), 0.);
+    }
+
+    /// A volume's columns, summed a piece at a time over the heights it reaches,
+    /// hold each point's own sum bit for bit.
+    #[test]
+    fn volumes_match_their_points() {
+        use crate::random::{LegacyRandom, RandomSource};
+        let adjustments = [
+            TerrainAdjustment::None,
+            TerrainAdjustment::Bury,
+            TerrainAdjustment::BeardThin,
+            TerrainAdjustment::BeardBox,
+            TerrainAdjustment::Encapsulate,
+        ];
+        let mut shaped = 0;
+        for seed in 0..60 {
+            let mut random = LegacyRandom::new(seed);
+            let mut next = |low: i32, high: i32| low + random.next_int_bound(high - low).unwrap();
+            let pieces = (0..next(1, 9))
+                .map(|_| {
+                    let low = [next(-20, 30), next(-10, 50), next(-20, 30)];
+                    let high = low.map(|v| v + next(0, 14));
+                    RigidPiece {
+                        bounds: StructureBounds::new(low, high).unwrap(),
+                        adjustment: adjustments[next(0, 5) as usize],
+                        ground_level_delta: next(-3, 18),
+                    }
+                })
+                .collect();
+            let junctions = (0..next(0, 7))
+                .map(|_| JigsawJunction {
+                    source_x: next(-14, 30),
+                    source_ground_y: next(-10, 60),
+                    source_z: next(-14, 30),
+                })
+                .collect();
+            let affected = StructureBounds::new([-8, -5, -9], [13, 55, 30]);
+            let b = Beardifier::new(pieces, junctions, affected);
+            for (sizes, minimum, steps) in [
+                ([16, 80, 16], [0, -16, 0], [1; 3]),
+                ([5, 11, 5], [-3, -13, 2], [4, 8, 4]),
+                ([3, 1, 2], [1, 20, 1], [1; 3]),
+            ] {
+                let volume = DensityVolume::new(sizes, minimum, steps).unwrap();
+                let mut values = vec![1.0; volume.size()];
+                b.sample_volume(&mut SamplerContext::default(), &mut values, volume)
+                    .unwrap();
+                for z in 0..sizes[2] as usize {
+                    for x in 0..sizes[0] as usize {
+                        for y in 0..sizes[1] as usize {
+                            let at = [x, y, z];
+                            let point: [i32; 3] =
+                                std::array::from_fn(|i| minimum[i] + at[i] as i32 * steps[i]);
+                            let value = values[volume.index(at).unwrap()];
+                            if affected.unwrap().contains(point) {
+                                let expected = b.sample_unchecked(point);
+                                assert_eq!(value.to_bits(), expected.to_bits(), "{seed} {point:?}");
+                                shaped += u32::from(value != 0.0);
+                            } else if steps == [1; 3] {
+                                assert_eq!(value.to_bits(), 0, "{seed} {point:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(shaped > 10_000, "{shaped}");
     }
 
     #[test]

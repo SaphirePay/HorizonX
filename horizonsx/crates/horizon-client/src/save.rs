@@ -2245,14 +2245,30 @@ fn read_region_record(
     let Some(region) = cached_region(cache, key, &path, false)? else {
         return Ok(None);
     };
-    let record = region
+    // A packed chunk is unpacked after the lock is let go.
+    let found = region
         .lock()
         .map_err(|_| "region file poisoned")?
-        .read(ChunkPos::new(x, z))?;
-    Ok(match record {
-        Some(r) => Some(r.nbt(Limits::saved())?),
-        None => None,
-    })
+        .find(ChunkPos::new(x, z))?;
+    let Some(found) = found else {
+        return Ok(None);
+    };
+    let packed = found.is_packed();
+    let record = found.record()?;
+    if packed {
+        // Land that is visited again loads as quickly as any other.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |t| t.as_secs() as u32);
+        let kept = region
+            .lock()
+            .map_err(|_| "region file poisoned")?
+            .keep_unpacked(ChunkPos::new(x, z), &record, now);
+        if let Err(e) = kept {
+            log::debug!("Horizon: chunk {x} {z} stays packed: {e}");
+        }
+    }
+    Ok(Some(record.nbt(Limits::saved())?))
 }
 /// Chunk and entity records waiting for the writer thread, by (entities?,
 /// x, z): reads see them before the region files do.
@@ -2454,16 +2470,19 @@ impl SaveDir {
         let Ok(region) = RegionFile::open(self.region_path("region", rx, rz)) else {
             return bits;
         };
-        let present: Vec<ChunkPos> = region.chunks().map(|(pos, _)| pos).collect();
+        let present: Vec<(ChunkPos, Option<bool>)> = region
+            .chunks()
+            .map(|(pos, _)| (pos, region.packed_is_old(pos)))
+            .collect();
         drop(region);
-        for pos in present {
-            let Some(root) = self.read_record("region", pos.x, pos.z) else {
-                continue;
+        for (pos, packed) in present {
+            let old = match packed {
+                Some(old) => old,
+                None => match self.read_record("region", pos.x, pos.z) {
+                    Some(root) => horizon_world::pack::is_old(&root.tag),
+                    None => continue,
+                },
             };
-            let old = match root.tag.get("DataVersion") {
-                Some(Tag::Int(version)) => *version < 4997,
-                _ => true,
-            } || root.tag.get("blending_data").is_some();
             if old {
                 let index = ((pos.x & 31) + (pos.z & 31) * 32) as usize;
                 bits[index / 64] |= 1 << (index % 64);

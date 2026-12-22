@@ -544,6 +544,16 @@ impl PalettedContainer {
             Palette::Single(_) => out.fill(table[0]),
             Palette::List(list) => {
                 assert!(table.len() >= list.len());
+                // The usual widths, each a loop of a known length with a table
+                // that covers every index.
+                match self.bits {
+                    1 => return self.unpack_bits::<T, 1, 64, 2>(table, out),
+                    2 => return self.unpack_bits::<T, 2, 32, 4>(table, out),
+                    4 => return self.unpack_bits::<T, 4, 16, 16>(table, out),
+                    5 => return self.unpack_bits::<T, 5, 12, 32>(table, out),
+                    6 => return self.unpack_bits::<T, 6, 10, 64>(table, out),
+                    _ => {}
+                }
                 let bits = usize::from(self.bits);
                 let per = 64 / bits;
                 let m = mask(self.bits);
@@ -555,6 +565,35 @@ impl PalettedContainer {
             }
             Palette::Global => return false,
         }
+        true
+    }
+    /// `unpack_mapped` for `BITS`-wide indices, `PER` to a word and `SIZE` of them.
+    fn unpack_bits<T: Copy, const BITS: usize, const PER: usize, const SIZE: usize>(
+        &self,
+        table: &[T],
+        out: &mut [T],
+    ) -> bool {
+        // An index past the table is a bug: it panics, as the general loop does.
+        let mut all = [table[0]; SIZE];
+        let known = table.len().min(SIZE);
+        all[..known].copy_from_slice(&table[..known]);
+        let mut highest = 0;
+        let mut lookup = |word: u64, cells: &mut [T]| {
+            for (slot, cell) in cells.iter_mut().enumerate() {
+                let index = (word >> (slot * BITS)) as usize & (SIZE - 1);
+                highest = highest.max(index);
+                *cell = all[index];
+            }
+        };
+        let (chunks, tail) = out.as_chunks_mut::<PER>();
+        let full = chunks.len();
+        for (cells, &word) in chunks.iter_mut().zip(self.words()) {
+            lookup(word, cells);
+        }
+        if let Some(&word) = self.words().get(full) {
+            lookup(word, tail);
+        }
+        assert!(highest < known, "index past the palette");
         true
     }
     /// All values in index order.

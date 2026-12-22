@@ -352,11 +352,37 @@ impl MeshPool {
 struct Mailbox {
     done: Mutex<VecDeque<Done>>,
     arrived: Condvar,
+    /// How many finished jobs the game thread waits for (`recv_batch`); 0 or 1, any.
+    want: AtomicUsize,
+    /// Generation workers with nothing queued: they need what finished handled now.
+    idle: AtomicUsize,
 }
 impl Mailbox {
     fn send(&self, done: Done) {
-        self.done.lock().unwrap().push_back(done);
-        self.arrived.notify_one();
+        let mut queue = self.done.lock().unwrap();
+        queue.push_back(done);
+        let enough = self.enough(queue.len());
+        drop(queue);
+        if enough {
+            self.arrived.notify_one();
+        }
+    }
+    fn enough(&self, waiting: usize) -> bool {
+        waiting >= self.want.load(Ordering::Relaxed).max(1)
+            || waiting > 0 && self.idle.load(Ordering::Relaxed) > 0
+    }
+    /// A generation worker found nothing queued (`true`), or got a job after that.
+    fn set_idle(&self, idle: bool) {
+        if !idle {
+            self.idle.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        // Under the lock, so the waiting thread sees it or is woken.
+        let queue = self.done.lock().unwrap();
+        self.idle.fetch_add(1, Ordering::Relaxed);
+        if !queue.is_empty() {
+            self.arrived.notify_one();
+        }
     }
     fn try_lock(&self) -> Option<MutexGuard<'_, VecDeque<Done>>> {
         match self.done.try_lock() {
@@ -375,11 +401,19 @@ impl Mailbox {
         self.try_lock()?.pop_front()
     }
     fn recv_timeout(&self, timeout: std::time::Duration) -> Option<Done> {
+        self.recv_batch(timeout, 1)
+    }
+    /// The first finished job once `want` of them are there, a generation
+    /// worker has nothing queued, or the time is up: each wake costs a look at
+    /// every proto chunk, and one per finished job was half a core.
+    fn recv_batch(&self, timeout: std::time::Duration, want: usize) -> Option<Done> {
         let done = self.done.lock().unwrap();
+        self.want.store(want, Ordering::Relaxed);
         let (mut done, _) = self
             .arrived
-            .wait_timeout_while(done, timeout, |done| done.is_empty())
+            .wait_timeout_while(done, timeout, |done| !self.enough(done.len()))
             .unwrap();
+        self.want.store(0, Ordering::Relaxed);
         done.pop_front()
     }
 }
@@ -830,9 +864,14 @@ impl Streaming {
                             let job = {
                                 let mut queue = tasks.jobs.lock().unwrap();
                                 let mut released = false;
+                                let mut idle = false;
                                 loop {
                                     if shared.stop.load(Ordering::Relaxed) {
                                         return;
+                                    }
+                                    if !helper && idle != queue.is_empty() {
+                                        idle = !idle;
+                                        shared.done.set_idle(idle);
                                     }
                                     if let Some(job) = queue.pop() {
                                         if released {
@@ -2284,7 +2323,12 @@ impl Streaming {
     /// Wait up to `timeout` for a worker to finish a job; the next `update`
     /// takes it. A server pumps generation with this between its ticks.
     pub fn wait(&mut self, timeout: std::time::Duration) {
-        if let Some(done) = self.shared.done.recv_timeout(timeout) {
+        self.wait_batch(timeout, false);
+    }
+    /// `wait`, for a batch of finished jobs while every worker has more to do.
+    pub fn wait_batch(&mut self, timeout: std::time::Duration, batch: bool) {
+        let want = if batch { (self.workers / 2).max(1) } else { 1 };
+        if let Some(done) = self.shared.done.recv_batch(timeout, want) {
             self.deferred.push(done);
         }
     }

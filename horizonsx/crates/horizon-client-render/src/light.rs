@@ -497,11 +497,17 @@ fn light_chunk_with_scratch(
                         emits |= *info >> 16 != 0;
                     }
                 }
+                // The block layers as rows of a fixed size, so a column's sixteen
+                // reads need no bounds checks.
+                let (layers, _) = infos.as_chunks::<256>();
+                let layers: &[[u32; 256]; 16] = layers[..16].try_into().expect("16 layers");
                 for &(col, xz, d) in cols {
                     let base = col as usize * h + y_base;
-                    let column = &mut states[base..base + 16];
-                    for (ly, state) in column.iter_mut().enumerate() {
-                        *state = infos[ly << 8 | xz as usize] as u16;
+                    let (xz, d) = (xz & 255, d);
+                    let column: &mut [u16; 16] =
+                        (&mut states[base..base + 16]).try_into().expect("16 blocks");
+                    for (state, layer) in column.iter_mut().zip(layers) {
+                        *state = layer[xz as usize] as u16;
                     }
                     if emits {
                         for ly in 0..16 {
@@ -531,8 +537,13 @@ fn light_chunk_with_scratch(
             }
             let c = &states[col * h..col * h + h];
             let s = &mut sky[col * h..col * h + h];
+            // Down to the first cell that isn't open air (0): two of those never
+            // occlude an edge, and most of a column's scan is above its ground.
             let mut y = h - 1;
-            s[y] = 15;
+            while y >= 16 && c[y - 16..=y].iter().fold(0, |any, &cell| any | cell) == 0 {
+                y -= 16;
+            }
+            s[y..h].fill(15);
             while y > 0 && !tables.packed_edge_occluded(c[y], c[y - 1]) {
                 y -= 1;
                 s[y] = 15;

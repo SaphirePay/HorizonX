@@ -402,6 +402,40 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
     pub fn block(&self, x: i32, y: i32, z: i32) -> BlockStateId {
         self.blocks.block(x, y, z)
     }
+    /// `block` of each block from (`x`, `y`, `z`) on along z, inside this chunk.
+    pub fn row_states(&self, x: i32, y: i32, z: i32, out: &mut [Option<BlockStateId>]) {
+        let blocks = &self.blocks;
+        match blocks.section_index(y) {
+            None => out.fill(Some(blocks.void_air)),
+            Some(section) if blocks.non_air[section] == 0 => out.fill(Some(blocks.air)),
+            Some(section) => {
+                let storage = &blocks.sections[section];
+                for (z, state) in (z..).zip(out) {
+                    *state = Some(storage.state(local_index(x, y, z)));
+                }
+            }
+        }
+    }
+    /// `block` of each block of the column at `x`, `z` from `low` up to `high`,
+    /// both inside the chunk, added to `out` a section at a time.
+    pub fn column_states(&self, x: i32, z: i32, low: i32, high: i32, out: &mut Vec<BlockStateId>) {
+        let blocks = &self.blocks;
+        let mut y = low;
+        while y <= high {
+            let Some(section) = blocks.section_index(y) else {
+                out.push(blocks.void_air);
+                y += 1;
+                continue;
+            };
+            let stop = high.min(y + 15 - ((y - blocks.min_y) & 15));
+            if blocks.non_air[section] == 0 {
+                out.resize(out.len() + (stop - y + 1) as usize, blocks.air);
+            } else {
+                blocks.sections[section].column(local_index(x, y, z), (stop - y + 1) as usize, out);
+            }
+            y = stop + 1;
+        }
+    }
     /// The states of the 16-block section starting at block `y` (a multiple
     /// of 16 inside this chunk), in `(y << 8) | (z << 4) | x` order, read in
     /// one pass; false (and `out` untouched) when `y` is not such a start.

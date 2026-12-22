@@ -231,7 +231,9 @@ impl OreFeature {
         size_y: i32,
     ) -> Result<bool, FeatureExecutionError<W::Error>> {
         let size = self.size as usize;
-        let mut data = vec![[0f64; 4]; size];
+        // At most 64 spheres (`size`), over at most 26x14x26 blocks.
+        let mut data = [[0f64; 4]; 64];
+        let data = &mut data[..size];
         for (i, entry) in data.iter_mut().enumerate() {
             let step = i as f32 / self.size as f32;
             let step64 = f64::from(step);
@@ -265,12 +267,20 @@ impl OreFeature {
             }
         }
         let tested_len = (size_xz as usize) * (size_y as usize) * (size_xz as usize);
-        let mut tested = vec![0u64; tested_len.div_ceil(64)];
+        let mut small = [0u64; 160];
+        let mut large = Vec::new();
+        let tested = match small.get_mut(..tested_len.div_ceil(64)) {
+            Some(tested) => tested,
+            None => {
+                large.resize(tested_len.div_ceil(64), 0u64);
+                &mut large[..]
+            }
+        };
         let mut placed = 0;
         // Each axis's squared offset, divided once per sphere: the same values the
         // per-block test works out, as its terms depend on one coordinate each.
         let (mut y_terms, mut z_terms) = (Vec::new(), Vec::new());
-        for [xx, yy, zz, r] in data {
+        for &[xx, yy, zz, r] in data.iter() {
             if r < 0.0 {
                 continue;
             }
@@ -299,80 +309,94 @@ impl OreFeature {
                     if xy >= 1.0 {
                         continue;
                     }
-                    // Asked at the first block of the row inside the sphere, as before.
-                    let mut outside = None;
-                    for (z, &zd2) in (z_min..).zip(&z_terms) {
-                        if xy + zd2 >= 1.0 {
-                            continue;
-                        }
-                        let out = match outside {
-                            Some(out) => out,
-                            None => {
-                                let out = world
-                                    .outside_build_height(y)
-                                    .map_err(FeatureExecutionError::Query)?;
-                                outside = Some(out);
-                                out
-                            }
-                        };
-                        if out {
-                            continue;
-                        }
-                        let index = i64::from(x.wrapping_sub(x_start))
-                            + i64::from(y.wrapping_sub(y_start)) * i64::from(size_xz)
-                            + i64::from(z.wrapping_sub(z_start))
-                                * i64::from(size_xz)
-                                * i64::from(size_y);
+                    // The offsets grow away from the centre, so the blocks inside
+                    // the sphere are one run of the row.
+                    let inside = |&zd2: &f64| xy + zd2 < 1.0;
+                    let Some(first) = z_terms.iter().position(inside) else {
+                        continue;
+                    };
+                    let last = z_terms.iter().rposition(inside).unwrap_or(first);
+                    if world
+                        .outside_build_height(y)
+                        .map_err(FeatureExecutionError::Query)?
+                    {
+                        continue;
+                    }
+                    let index = |z: i32| {
                         // The sphere bounds keep indices inside the native BitSet.
-                        let Some(index) = usize::try_from(index).ok().filter(|&i| i < tested_len)
-                        else {
-                            return Err(FeatureExecutionError::WorkLimit);
-                        };
-                        let (word, bit) = (&mut tested[index / 64], 1u64 << (index % 64));
-                        if *word & bit != 0 {
-                            continue;
+                        usize::try_from(
+                            i64::from(x.wrapping_sub(x_start))
+                                + i64::from(y.wrapping_sub(y_start)) * i64::from(size_xz)
+                                + i64::from(z.wrapping_sub(z_start))
+                                    * i64::from(size_xz)
+                                    * i64::from(size_y),
+                        )
+                        .ok()
+                        .filter(|&i| i < tested_len)
+                    };
+                    let end = z_min + last as i32;
+                    let mut start = z_min + first as i32;
+                    while start <= end {
+                        // The part of the run in one chunk: written to or not as a
+                        // whole, and read in one go (a block is written only after
+                        // it was read, and once).
+                        let stop = (start | 15).min(end);
+                        let run = start..=stop;
+                        let from = start;
+                        start = stop + 1;
+                        let mut fresh = 0u32;
+                        for z in run.clone() {
+                            let Some(index) = index(z) else {
+                                return Err(FeatureExecutionError::WorkLimit);
+                            };
+                            let (word, bit) = (&mut tested[index / 64], 1u64 << (index % 64));
+                            fresh |= u32::from(*word & bit == 0) << (z - from);
+                            *word |= bit;
                         }
-                        *word |= bit;
-                        let p = [x, y, z];
-                        if !world
-                            .ensure_can_write(p)
-                            .map_err(FeatureExecutionError::Query)?
+                        if fresh == 0
+                            || !world
+                                .ensure_can_write([x, y, from])
+                                .map_err(FeatureExecutionError::Query)?
                         {
                             continue;
                         }
-                        let Some(state) = world
-                            .section_block(p)
-                            .map_err(FeatureExecutionError::Query)?
-                        else {
-                            continue;
-                        };
-                        for (rule, target) in &self.targets {
-                            if !rule.test(state, p, random) {
+                        let mut states = [None; 16];
+                        world
+                            .section_row([x, y, from], &mut states[..(stop - from + 1) as usize])
+                            .map_err(FeatureExecutionError::Query)?;
+                        for (z, state) in run.zip(states) {
+                            let Some(state) = state.filter(|_| fresh >> (z - from) & 1 == 1) else {
                                 continue;
-                            }
-                            if !skip_air_check(random, self.discard) {
-                                let mut exposed = false;
-                                for direction in Direction::ALL {
-                                    let n = direction.normal();
-                                    let q = std::array::from_fn(|i| p[i].wrapping_add(n[i]));
-                                    let neighbor = world
-                                        .section_block(q)
-                                        .map_err(FeatureExecutionError::Query)?
-                                        .unwrap_or(self.air[0]);
-                                    if self.air.contains(&neighbor) {
-                                        exposed = true;
-                                        break;
-                                    }
-                                }
-                                if exposed {
+                            };
+                            let p = [x, y, z];
+                            for (rule, target) in &self.targets {
+                                if !rule.test(state, p, random) {
                                     continue;
                                 }
+                                if !skip_air_check(random, self.discard) {
+                                    let mut exposed = false;
+                                    for direction in Direction::ALL {
+                                        let n = direction.normal();
+                                        let q = std::array::from_fn(|i| p[i].wrapping_add(n[i]));
+                                        let neighbor = world
+                                            .section_block(q)
+                                            .map_err(FeatureExecutionError::Query)?
+                                            .unwrap_or(self.air[0]);
+                                        if self.air.contains(&neighbor) {
+                                            exposed = true;
+                                            break;
+                                        }
+                                    }
+                                    if exposed {
+                                        continue;
+                                    }
+                                }
+                                world
+                                    .set_section_block(p, *target)
+                                    .map_err(FeatureExecutionError::Query)?;
+                                placed += 1;
+                                break;
                             }
-                            world
-                                .set_section_block(p, *target)
-                                .map_err(FeatureExecutionError::Query)?;
-                            placed += 1;
-                            break;
                         }
                     }
                 }

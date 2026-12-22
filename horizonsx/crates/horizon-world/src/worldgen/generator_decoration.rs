@@ -1299,6 +1299,18 @@ impl PlacementContext for World<'_> {
             .map_err(|e| query(format!("{e:?}")))?;
         Ok(())
     }
+    fn section_row(
+        &mut self,
+        [x, y, z]: [i32; 3],
+        out: &mut [Option<BlockStateId>],
+    ) -> Result<(), PlacementQueryError> {
+        if self.outside_build_height(y)? {
+            out.fill(None);
+            return Ok(());
+        }
+        self.region.chunk(x >> 4, z >> 4)?.row_states(x, y, z, out);
+        Ok(())
+    }
     /// BulkSectionAccess write: section storage only, no heightmap updates.
     fn set_section_block(
         &mut self,

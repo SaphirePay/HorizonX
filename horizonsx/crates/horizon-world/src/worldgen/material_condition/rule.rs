@@ -114,8 +114,8 @@ impl<R: RandomSource> CompiledRule<R> {
                 richness,
                 filler_gap,
             } => {
-                let density = context.surface.bind_density(density, true)?;
-                let richness = context.surface.bind_density(richness, true)?;
+                let density = context.surface.bind_vein(density, true)?;
+                let richness = context.surface.bind_vein(richness, false)?;
                 let gap = context.surface.bind_density(filler_gap, false)?;
                 let random = root.from_hash_of("minecraft:ore").fork_positional();
                 Self::OreVein {
@@ -425,6 +425,9 @@ where
     ) -> &'a SurfaceVariants {
         if let Some((ores, plain)) = &variants.without_veins
             && ores.iter().all(|&ore| {
+                if self.context.surface.never_positive(ore, x, z, lo, hi) {
+                    return true;
+                }
                 let Some((values, first)) = self.context.surface.density_column(ore, x, z) else {
                     return false;
                 };
@@ -518,6 +521,9 @@ impl<R: RandomSource, S: MaterialSurfaceQueries> MaterialConditions<R, S> {
         mask.fill(true);
         let low = top.wrapping_sub(mask.len() as i32).wrapping_add(1);
         for &density in gate {
+            if self.context.surface.never_positive(density, x, z, low, top) {
+                continue;
+            }
             let Some((values, first)) = self.context.surface.density_column(density, x, z) else {
                 return false;
             };

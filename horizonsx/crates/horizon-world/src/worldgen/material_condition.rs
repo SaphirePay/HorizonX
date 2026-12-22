@@ -41,6 +41,20 @@ pub trait MaterialSurfaceQueries {
     ) -> Result<usize, DecodeError> {
         Err(DecodeError::Field("missing material density provider"))
     }
+    /// Bind an ore vein's density: its `gate`, read only for whether it is above
+    /// 0 and by how much, or its richness, read only where the gate is above 0.
+    fn bind_vein(
+        &mut self,
+        sampler: Arc<dyn horizon_core::density::DensitySampler>,
+        _gate: bool,
+    ) -> Result<usize, DecodeError> {
+        self.bind_density(sampler, true)
+    }
+    /// Whether density `index` is known to be at most 0 at each block of the
+    /// column at `x`, `z` from `low` to `high`.
+    fn never_positive(&self, _index: usize, _x: i32, _z: i32, _low: i32, _high: i32) -> bool {
+        false
+    }
     fn density(&mut self, _index: usize, _position: BlockPos) -> Result<f32, MaterialRuleError> {
         Err(MaterialRuleError::MissingDensityProvider)
     }
@@ -101,6 +115,16 @@ impl<T: MaterialSurfaceQueries + ?Sized> MaterialSurfaceQueries for &mut T {
         eager: bool,
     ) -> Result<usize, DecodeError> {
         (**self).bind_density(sampler, eager)
+    }
+    fn bind_vein(
+        &mut self,
+        sampler: Arc<dyn horizon_core::density::DensitySampler>,
+        gate: bool,
+    ) -> Result<usize, DecodeError> {
+        (**self).bind_vein(sampler, gate)
+    }
+    fn never_positive(&self, index: usize, x: i32, z: i32, low: i32, high: i32) -> bool {
+        (**self).never_positive(index, x, z, low, high)
     }
     fn density(&mut self, index: usize, position: BlockPos) -> Result<f32, MaterialRuleError> {
         (**self).density(index, position)

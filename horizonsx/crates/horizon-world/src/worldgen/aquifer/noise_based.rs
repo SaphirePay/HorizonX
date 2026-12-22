@@ -640,33 +640,20 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
                 self.cached_py[i] = point.y;
             }
         }
-        let mut distances = [i32::MAX; 4];
-        let mut indices = [0usize; 4];
+        // The four nearest cells, sorted without branches: each key is a cell's
+        // distance, then how late it comes, as equal distances insert before
+        // existing entries in vanilla.
+        let mut nearest = [i64::MAX; 4];
         for i in 0..12 {
             let ay = self.cached_py[i].wrapping_sub(y);
             let distance = self.cached_h[i].wrapping_add(ay.wrapping_mul(ay));
-            let index = self.cached_indices[i];
-            // Equal distances insert before existing entries, as in vanilla.
-            if distance <= distances[0] {
-                distances = [distance, distances[0], distances[1], distances[2]];
-                indices = [index, indices[0], indices[1], indices[2]];
-            } else if distance <= distances[1] {
-                distances[3] = distances[2];
-                distances[2] = distances[1];
-                distances[1] = distance;
-                indices[3] = indices[2];
-                indices[2] = indices[1];
-                indices[1] = index;
-            } else if distance <= distances[2] {
-                distances[3] = distances[2];
-                distances[2] = distance;
-                indices[3] = indices[2];
-                indices[2] = index;
-            } else if distance <= distances[3] {
-                distances[3] = distance;
-                indices[3] = index;
+            let mut key = i64::from(distance) << 4 | (11 - i as i64);
+            for slot in &mut nearest {
+                (*slot, key) = ((*slot).min(key), (*slot).max(key));
             }
         }
+        let distances = nearest.map(|key| (key >> 4) as i32);
+        let indices = nearest.map(|key| self.cached_indices[(11 - (key & 15)) as usize]);
         let a = self.status(context, indices[0])?;
         let s01 = similarity(distances[0], distances[1]);
         let candidate = a.at(y, self.blocks.air());

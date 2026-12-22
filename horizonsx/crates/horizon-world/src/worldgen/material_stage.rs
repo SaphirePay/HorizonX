@@ -107,10 +107,7 @@ impl<'a, 'r, B: TerrainBlockStates> Column<'a, 'r, B> {
         let low = min.max(chunk_min);
         cache.clear();
         if high >= low {
-            cache.reserve((high - low + 1) as usize);
-            for y in low..=high {
-                cache.push(chunk.block(x, y, z));
-            }
+            chunk.column_states(x, z, low, high, cache);
         }
         Self {
             chunk,
@@ -328,6 +325,8 @@ where
         SamplerContext::default(),
     )?;
     std::mem::swap(sources.sampler_context_mut(), inputs.density_context);
+    // The ore veins' interpolated noises are proven from their kept corners.
+    sources.sampler_context_mut().keep_corners(true);
     let mut worker = MaterialConditions::<R, _>::new(inputs.generation, inputs.root, sources);
     let result = build_columns(
         chunk,
@@ -340,6 +339,7 @@ where
     let surface = worker.into_surface();
     let plane = surface.plane_values();
     let (_, mut context) = surface.into_parts();
+    context.keep_corners(false);
     std::mem::swap(&mut context, inputs.density_context);
     result.map(|()| plane)
 }

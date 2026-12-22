@@ -16,8 +16,9 @@ pub enum Shape {
 /// columns along the edge between two are generated with both.
 const STRIP_WIDTH: i32 = 256;
 /// How many chunks a band holds at least: enough to keep every worker busy
-/// while the rows before it finish.
-const BAND_CHUNKS: i32 = 1024;
+/// while the rows before it finish. 1024 left 16 workers idle a tenth of the
+/// time; past 2048 only the memory grows.
+const BAND_CHUNKS: i32 = 2048;
 
 pub struct Pregen {
     /// The centre chunk and the radius in chunks.

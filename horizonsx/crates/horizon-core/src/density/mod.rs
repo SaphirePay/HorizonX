@@ -564,6 +564,15 @@ impl DensitySampler for GradientSampler {
     fn depends_only_on_y(&self) -> bool {
         self.axis == Axis::Y
     }
+    /// A clamped ramp up y only rises or only falls, rounding included, so its
+    /// ends bound it exactly.
+    fn layer_bounds(&self, _: &SamplerContext, _: DensityVolume, y: [i32; 2]) -> Option<(f64, f64)> {
+        if self.axis != Axis::Y || !matches!(self.tiling, TilingMode::ClampToEdge) {
+            return None;
+        }
+        let [a, b] = [f64::from(self.compute(y[0]).ok()?), f64::from(self.compute(y[1]).ok()?)];
+        (!a.is_nan() && !b.is_nan()).then(|| (a.min(b), a.max(b)))
+    }
     fn sample_volume(
         &self,
         _: &mut SamplerContext,

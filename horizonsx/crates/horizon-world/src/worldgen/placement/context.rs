@@ -64,6 +64,17 @@ pub trait PlacementContext {
         }
         self.block_state(position).map(Some)
     }
+    /// `section_block` of each block from `position` on along z, all in one chunk.
+    fn section_row(
+        &mut self,
+        [x, y, z]: [i32; 3],
+        out: &mut [Option<crate::registry::BlockStateId>],
+    ) -> Result<(), PlacementQueryError> {
+        for (z, state) in (z..).zip(out) {
+            *state = self.section_block([x, y, z])?;
+        }
+        Ok(())
+    }
     /// Raw LevelChunkSection write: no heightmap, light, POI or neighbor effects.
     fn set_section_block(
         &mut self,

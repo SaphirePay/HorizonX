@@ -65,6 +65,20 @@ impl<'r> GenSection<'r> {
             Store::Packed(values) => BlockStateId(values.get(index & 4095)),
         }
     }
+    /// The `count` states from `index` up, one block (256 indices) apart, added to `out`.
+    pub fn column(&self, index: usize, count: usize, out: &mut Vec<BlockStateId>) {
+        match &self.store {
+            Store::Uniform(state) => out.resize(out.len() + count, *state),
+            Store::Narrow(values) => out.extend(
+                values[index & 4095..]
+                    .iter()
+                    .step_by(256)
+                    .take(count)
+                    .map(|&value| BlockStateId(u32::from(value))),
+            ),
+            _ => out.extend((0..count).map(|i| self.state(index + i * 256))),
+        }
+    }
     /// Every state in index order.
     pub fn fill_states(&self, out: &mut [u32; 4096]) {
         match &self.store {

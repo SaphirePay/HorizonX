@@ -17,6 +17,7 @@ pub struct MaterialDensitySources<S: MaterialSurfaceQueries> {
     densities: Vec<BoundDensity>,
     /// Eagerly sampled volumes, shared by bindings of the same density root.
     buffers: Vec<Vec<f32>>,
+    veins: Vec<Vein>,
     retained_samples: usize,
     plane: DensityVolume,
     sampler: Arc<dyn DensitySampler>,
@@ -29,7 +30,26 @@ pub struct MaterialDensitySources<S: MaterialSurfaceQueries> {
 struct BoundDensity {
     sampler: Arc<dyn DensitySampler>,
     buffer: Option<usize>,
+    /// Its entry in `veins` instead of a buffer over the whole volume.
+    vein: Option<usize>,
 }
+/// An ore vein's density over the chunk, by tiles of 4x4 columns: most chunks
+/// have no vein, which the interpolated noises' corners prove a tile at a time.
+struct Vein {
+    sampler: Arc<dyn DensitySampler>,
+    tiles: [Tile; 16],
+}
+enum Tile {
+    /// Not sampled yet.
+    Unknown,
+    /// At most 0 at every block.
+    Never,
+    Values(Vec<f32>),
+}
+/// Columns a side of a tile, and the blocks its lowest layer must start a
+/// multiple of (an interpolated cell's height).
+const TILE: usize = 4;
+const TILE_LAYER: i32 = 8;
 impl<S: MaterialSurfaceQueries> MaterialDensitySources<S> {
     pub fn sampler_context_mut(&mut self) -> &mut SamplerContext {
         &mut self.context
@@ -78,6 +98,42 @@ impl<S: MaterialSurfaceQueries> MaterialDensitySources<S> {
     pub fn set_known_plane(&mut self, known: Option<(DensityVolume, Vec<f32>)>) {
         self.known_plane = known;
     }
+    /// The tile holding the column at `x`, `z`, and the column's place in it.
+    #[inline]
+    fn tile_of(&self, x: i32, z: i32) -> Option<(usize, usize)> {
+        let [mx, _, mz] = self.expected.minimum();
+        let lx = x.wrapping_sub(mx) as u32 as usize;
+        let lz = z.wrapping_sub(mz) as u32 as usize;
+        (lx < 16 && lz < 16)
+            .then(|| (lx / TILE + lz / TILE * 4, lx % TILE + lz % TILE * TILE))
+    }
+    /// Sample `count` layers of a tile from layer `start` (a cell's first); the
+    /// others are at most 0.
+    fn sample_tile(
+        &mut self,
+        vein: usize,
+        tile: usize,
+        start: usize,
+        count: usize,
+    ) -> Result<(), horizon_core::density::SampleError> {
+        let whole = tile_volume(self.expected, tile)?;
+        let part = whole.y_layers(start, count)?;
+        let mut sampled = vec![0.0; part.size()];
+        let sampler = self.veins[vein].sampler.clone();
+        sampler.sample_volume(&mut self.context, &mut sampled, part)?;
+        let height = whole.sizes()[1];
+        let values = if count == height {
+            sampled
+        } else {
+            let mut values = vec![-1.0; whole.size()];
+            for (to, from) in values.chunks_exact_mut(height).zip(sampled.chunks_exact(count)) {
+                to[start..start + count].copy_from_slice(from);
+            }
+            values
+        };
+        self.veins[vein].tiles[tile] = Tile::Values(values);
+        Ok(())
+    }
     pub fn into_parts(self) -> (S, SamplerContext) {
         (self.surface, self.context)
     }
@@ -100,6 +156,7 @@ impl<S: MaterialSurfaceQueries> MaterialDensitySources<S> {
             expected,
             densities: Vec::new(),
             buffers: Vec::new(),
+            veins: Vec::new(),
             retained_samples: 0,
             plane,
             sampler,
@@ -141,8 +198,87 @@ impl<S: MaterialSurfaceQueries> MaterialSurfaceQueries for MaterialDensitySource
             }
         };
         let index = self.densities.len();
-        self.densities.push(BoundDensity { sampler, buffer });
+        self.densities.push(BoundDensity { sampler, buffer, vein: None });
         Ok(index)
+    }
+    fn bind_vein(&mut self, sampler: Arc<dyn DensitySampler>, gate: bool) -> Result<usize, DecodeError> {
+        let volume = self.expected;
+        if volume.steps() != [1; 3]
+            || volume.sizes()[0] != 16
+            || volume.sizes()[2] != 16
+            || volume.sizes()[1] < 2
+            || self.densities.len() >= 32768
+        {
+            return self.bind_density(sampler, true);
+        }
+        let shared = self.veins.iter().position(|vein| Arc::ptr_eq(&vein.sampler, &sampler));
+        if shared.is_none() && gate {
+            sampler.prepare(&mut self.context, volume)?;
+        }
+        // A tile's fill gives the whole volume's values where it starts at the
+        // interpolated cells' first corners.
+        if !self
+            .context
+            .corner_grids_tile(volume.minimum(), [TILE as i32, TILE_LAYER, TILE as i32])
+        {
+            return self.bind_density(sampler, true);
+        }
+        let vein = match shared {
+            Some(vein) => vein,
+            None => {
+                self.veins.push(Vein { sampler: sampler.clone(), tiles: [const { Tile::Unknown }; 16] });
+                self.veins.len() - 1
+            }
+        };
+        if gate {
+            let bottom = volume.minimum()[1];
+            let top = bottom + volume.sizes()[1] as i32 - 1;
+            for tile in 0..16 {
+                if !matches!(self.veins[vein].tiles[tile], Tile::Unknown) {
+                    continue;
+                }
+                let part = tile_volume(volume, tile)?;
+                let never = |context: &SamplerContext, low: i32, high: i32| {
+                    sampler
+                        .layer_bounds(context, part, [low, high.min(top)])
+                        .is_some_and(|(_, high)| high <= 0.0)
+                };
+                if never(&self.context, bottom, top) {
+                    self.veins[vein].tiles[tile] = Tile::Never;
+                    continue;
+                }
+                // Only the layers of cells from the first to the last that can
+                // hold the vein are sampled.
+                let layers = (top - bottom) / TILE_LAYER + 1;
+                let open = |context: &SamplerContext, layer: i32| {
+                    let low = bottom + layer * TILE_LAYER;
+                    !never(context, low, low + TILE_LAYER - 1)
+                };
+                let Some(first) = (0..layers).find(|&layer| open(&self.context, layer)) else {
+                    self.veins[vein].tiles[tile] = Tile::Never;
+                    continue;
+                };
+                let last = (first..layers).rev().find(|&layer| open(&self.context, layer)).unwrap_or(first);
+                let height = volume.sizes()[1];
+                let start = (first * TILE_LAYER) as usize;
+                let count = ((last + 1) * TILE_LAYER).min(height as i32) as usize - start;
+                self.sample_tile(vein, tile, start, count)?;
+            }
+        }
+        let index = self.densities.len();
+        self.densities.push(BoundDensity { sampler, buffer: None, vein: Some(vein) });
+        Ok(index)
+    }
+    fn never_positive(&self, index: usize, x: i32, z: i32, low: i32, high: i32) -> bool {
+        let Some(vein) = self.densities.get(index).and_then(|bound| bound.vein) else {
+            return false;
+        };
+        let bottom = self.expected.minimum()[1];
+        low >= bottom
+            && i64::from(high) < i64::from(bottom) + self.expected.sizes()[1] as i64
+            && self
+                .tile_of(x, z)
+                .is_some_and(|(tile, _)| matches!(self.veins[vein].tiles[tile], Tile::Never))
     }
     fn density(&mut self, index: usize, position: BlockPos) -> Result<f32, MaterialRuleError> {
         let source = self
@@ -150,6 +286,23 @@ impl<S: MaterialSurfaceQueries> MaterialSurfaceQueries for MaterialDensitySource
             .get(index)
             .ok_or(MaterialRuleError::MissingDensityProvider)?;
         let position = [position.x, position.y, position.z];
+        if let Some(vein) = source.vein
+            && let Some((tile, column)) = self.tile_of(position[0], position[2])
+        {
+            let height = self.expected.sizes()[1];
+            let y = position[1].wrapping_sub(self.expected.minimum()[1]) as u32 as usize;
+            if y < height {
+                if matches!(self.veins[vein].tiles[tile], Tile::Unknown) {
+                    self.sample_tile(vein, tile, 0, height)?;
+                }
+                return Ok(match &self.veins[vein].tiles[tile] {
+                    Tile::Values(values) => values[column * height + y],
+                    // Read only for being above 0.
+                    _ => -1.0,
+                });
+            }
+        }
+        let source = &self.densities[index];
         if let Some(buffer) = source.buffer {
             if let Some(index) = block_index(self.expected, position) {
                 return Ok(self.buffers[buffer][index]);
@@ -158,7 +311,19 @@ impl<S: MaterialSurfaceQueries> MaterialSurfaceQueries for MaterialDensitySource
         Ok(source.sampler.sample_value(&mut self.context, position)?)
     }
     fn density_column(&self, index: usize, x: i32, z: i32) -> Option<(&[f32], i32)> {
-        let buffer = self.densities.get(index)?.buffer?;
+        let bound = self.densities.get(index)?;
+        if let Some(vein) = bound.vein {
+            let (tile, column) = self.tile_of(x, z)?;
+            let height = self.expected.sizes()[1];
+            return match &self.veins[vein].tiles[tile] {
+                Tile::Values(values) => Some((
+                    &values[column * height..(column + 1) * height],
+                    self.expected.minimum()[1],
+                )),
+                _ => None,
+            };
+        }
+        let buffer = bound.buffer?;
         let volume = self.expected;
         if volume.steps() != [1; 3] {
             return None;
@@ -228,6 +393,20 @@ impl<S: MaterialSurfaceQueries> MaterialSurfaceQueries for MaterialDensitySource
     fn band(&mut self, position: BlockPos) -> Result<BlockStateId, MaterialRuleError> {
         self.surface.band(position)
     }
+}
+
+/// Tile `tile` of a 16x16 `volume`, all its layers.
+fn tile_volume(
+    volume: DensityVolume,
+    tile: usize,
+) -> Result<DensityVolume, horizon_core::density::SampleError> {
+    let [x, y, z] = volume.minimum();
+    let (tx, tz) = ((tile % 4 * TILE) as i32, (tile / 4 * TILE) as i32);
+    Ok(DensityVolume::new(
+        [TILE as i32, volume.sizes()[1] as i32, TILE as i32],
+        [x.wrapping_add(tx), y, z.wrapping_add(tz)],
+        [1; 3],
+    )?)
 }
 
 /// `DensityVolume::index_of_block` without its per-axis divisions for the
