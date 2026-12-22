@@ -128,13 +128,13 @@ pub fn check_now() {
     });
 }
 
-/// Checks soon after the app opens, then every 6 hours while it is open.
+/// Checks soon after the app opens, then every half hour while it is open.
 pub fn start_checking() {
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(20));
         loop {
             check_now();
-            std::thread::sleep(std::time::Duration::from_secs(6 * 3600));
+            std::thread::sleep(std::time::Duration::from_secs(30 * 60));
         }
     });
 }

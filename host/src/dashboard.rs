@@ -2,6 +2,7 @@
 //! Performance, Backups, Schedule, Settings, Files), the open one on the right under the server's
 //! name, state and Start / Stop / Restart.
 use crate::app::{Ev, Field, HostApp};
+use crate::plugins_page::JAVA_LAYER;
 use crate::ui::{self, white, Kind, Tone};
 use gpui::{div, prelude::*, ClickEvent, Context, Div, FontWeight, SharedString, Window};
 use crate::ui::px;
@@ -749,6 +750,15 @@ impl HostApp {
             let f = set("properties.horizonsx-region-threads");
             ui::toggle("set-regions", regions).on_click(move |_, _, cx| f((!regions).to_string(), cx))
         };
+        // The Java layer: always here, whether or not the server has a jar yet.
+        if !self.java.contains_key(dir) {
+            self.java.insert(dir.to_path_buf(), (vec![], host::java_layer_on(dir)));
+            self.load_details(dir);
+        }
+        let layer = self.java.get(dir).is_some_and(|(_, on)| *on);
+        // Switched while the server runs: say so until it restarts.
+        let waiting = self.status_of(dir).running() && self.pages.pending.get(dir).is_some_and(|p| p.contains(JAVA_LAYER));
+        let layer_c = self.java_switch("set-java-layer", dir, layer, cx);
         let confirm = self.dash.confirm_delete;
         let d2 = dir.to_path_buf();
         let delete = ui::button("delete-server", if confirm { "Press again to delete it" } else { "Delete this server" }, Kind::Danger).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -776,6 +786,16 @@ impl HostApp {
                         if regions { "Region threads · HorizonsX" } else { "Region threads · off (Horizon)" },
                         "On: each part of the world runs at its own speed, for big player counts, and lag stays where it starts. Off: one TPS for the whole server, like Paper. Applies at the next restart.",
                         regions_c,
+                    ))
+                    .child(ui::setting_row(
+                        match (layer, waiting) {
+                            (true, true) => "Java plugins · on after a restart",
+                            (false, true) => "Java plugins · off after a restart",
+                            (true, false) => "Java plugins · on",
+                            (false, false) => "Java plugins · off",
+                        },
+                        "The Java layer: runs Bukkit, Spigot and Paper plugins (.jar files) on this server. Turn it on, add your plugins on the Plugins page, then restart the server.",
+                        layer_c,
                     ))
                     .child(ui::setting_row("Game mode", "", mode_c))
                     .child(ui::setting_row("Difficulty", "", diff_c))

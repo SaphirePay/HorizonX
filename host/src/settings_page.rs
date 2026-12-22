@@ -147,7 +147,7 @@ impl HostApp {
         let mut g = group("Java plugins").child(
             ui::text(12.5, FontWeight::NORMAL, ink::QUIET)
                 .pb(px(6.))
-                .child("Bukkit, Spigot and Paper plugin jars run unchanged on HorizonsX's Java layer. A server with the layer runs the jars in its plugins folder."),
+                .child("Bukkit, Spigot and Paper plugin jars run unchanged on HorizonsX's Java layer. Turn it on for a server, add its plugin jars, then restart it."),
         );
         for e in self.list.clone() {
             if !self.java.contains_key(&e.dir) {
@@ -163,7 +163,7 @@ impl HostApp {
             g = g.child(row(
                 e.name.clone(),
                 if layer { format!("Java layer on · {} jar{}", jars.len(), if jars.len() == 1 { "" } else { "s" }) } else { "Java layer off".to_string() },
-                div().flex().items_center().gap(px(8.)).child(ui::chip(if layer { "On" } else { "Off" }, Some(if layer { Tone::Live } else { Tone::Off }))).child(manage),
+                div().flex().items_center().gap(px(12.)).child(manage).child(self.java_switch(format!("java-layer-{}", e.name), &e.dir, layer, cx)),
             ));
         }
         g

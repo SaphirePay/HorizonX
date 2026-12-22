@@ -4,10 +4,13 @@
 use crate::app::{Ev, Field, HostApp};
 use crate::pages::{self, panel_title, plugin_folder};
 use crate::ui::{self, px, white, Kind, Tone};
-use gpui::{div, prelude::*, ClickEvent, Context, Div, FontWeight, PathPromptOptions, SharedString};
+use gpui::{div, prelude::*, ClickEvent, Context, Div, FontWeight, PathPromptOptions, SharedString, Stateful};
 use horizon_launcher::{host, plugin_market};
 use horizon_theme::glass::{ink, radius};
 use std::path::{Path, PathBuf};
+
+/// How a change of the Java layer is named among those waiting for a restart.
+pub(crate) const JAVA_LAYER: &str = "The Java layer";
 
 /// One row of the installed list.
 struct Row {
@@ -140,26 +143,23 @@ impl HostApp {
                 installed = installed.child(self.plugin_row(&dir, i, r, st.running(), layer, cx));
             }
         }
-        if filter != 1 && !java.is_empty() {
-            let d = dir.clone();
+        // Always there, jars or not: this is where people look for how to run them.
+        if filter != 1 {
             let switch = div()
                 .flex()
                 .items_center()
                 .gap(px(8.))
                 .child(ui::text(12., FontWeight::NORMAL, ink::QUIET).child("Java layer"))
-                .child(ui::toggle("java-layer-on", layer).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    match host::set_java_layer(&d, !layer) {
-                        Ok(()) => {
-                            if this.status_of(&d).running() {
-                                this.pages.pending.entry(d.clone()).or_default().insert("The Java layer".into());
-                            }
-                        }
-                        Err(e) => this.note = Some((e, std::time::Instant::now())),
-                    }
-                    this.load_details(&d);
-                    cx.notify();
-                })));
+                .child(self.java_switch("java-layer-on", &dir, layer, cx));
             installed = installed.child(group(if layer { "Java plugins · apply at the next restart" } else { "Java plugins · the Java layer is off on this server" }).child(switch));
+            if java.is_empty() {
+                let what = if layer {
+                    "Ready for Bukkit, Spigot and Paper plugins: add their .jar files, then restart the server."
+                } else {
+                    "Turn on the Java layer to run Bukkit, Spigot and Paper plugins. Adding a .jar turns it on too, unless you switched it off."
+                };
+                installed = installed.child(ui::text(12.5, FontWeight::NORMAL, ink::QUIET).px(px(4.)).pt(px(4.)).child(what));
+            }
             for (i, r) in java.iter().enumerate() {
                 installed = installed.child(self.plugin_row(&dir, 100 + i, r, st.running(), layer, cx));
             }
@@ -282,6 +282,29 @@ impl HostApp {
             .child(div().flex_none().w(px(64.)).flex().justify_center().child(control))
             .child(settings)
             .child(remove)
+    }
+
+    /// The Java layer's switch for one server (the Plugins page and Settings).
+    pub(crate) fn java_switch(&self, id: impl Into<SharedString>, dir: &Path, layer: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let d = dir.to_path_buf();
+        ui::toggle(id, layer).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            match host::set_java_layer(&d, !layer) {
+                Ok(()) => {
+                    if this.status_of(&d).running() {
+                        let waiting = this.pages.pending.entry(d.clone()).or_default();
+                        // Switched back before a restart: nothing waits any more.
+                        if !waiting.remove(JAVA_LAYER) {
+                            waiting.insert(JAVA_LAYER.into());
+                            let to = if layer { "off" } else { "on" };
+                            this.note = Some((format!("The Java layer turns {to} when the server restarts."), std::time::Instant::now()));
+                        }
+                    }
+                }
+                Err(e) => this.note = Some((e, std::time::Instant::now())),
+            }
+            this.load_details(&d);
+            cx.notify();
+        }))
     }
 
     /// "Add a .jar": the system's file picker, then the jars go into the server's plugins folder.

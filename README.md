@@ -94,7 +94,7 @@ rights, add them to the whitelist, message them, kick them, or ban and unban the
 - **Get plugins from Modrinth:** search the Paper, Spigot and Bukkit plugins made for 26.3. **Add** puts one on the
   server, or **Add to all** on every server, with the plugins it needs.
 - **Add a .jar** puts in a Paper or Spigot plugin; the Java layer comes with it.
-- **The Java layer** has its own switch on each server. Off keeps the jars but doesn't load them, and nothing turns it
+- **The Java layer** has its own switch in each server's Settings (and on the Plugins page and in Settings → Java plugins). Off keeps the jars but doesn't load them, and nothing turns it
   back on by itself.
 
 **Networks.** Put several servers behind one address with `horizon-proxy`, HorizonsX's Rust proxy. Pick a lobby;
@@ -117,7 +117,7 @@ one click (Settings > AI assistants), then ask in plain words: make a server, ad
 change settings, set up the network, or find out why a server lags. It asks you before deleting anything
 ([AI-ASSISTANTS.md](docs/AI-ASSISTANTS.md)).
 
-**Updates itself.** HorizonX checks its GitHub releases when it opens and every 6 hours. A newer release is
+**Updates itself.** HorizonX checks its GitHub releases when it opens and every half hour after that. A newer release is
 downloaded, checked against its SHA-256 and put in place: the app, the HorizonsX engine, the plugins and the Java layer.
 Running servers keep running, because they are separate processes, and take the new engine at their next restart.
 Settings > Updates shows what it is doing and has **Check now**. Download the zip once; after that it stays current.
